@@ -1,0 +1,21 @@
+# 認証情報
+.env
+credentials.json
+skill-plus-json*.json
+
+# データ（CSV / スクリーンショット / ブラウザ状態）
+data/*.csv
+data/*.png
+data/*.json
+
+# ログ
+logs/*.log
+logs/*.log.*
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Playwright
+.playwright/

@@ -1,0 +1,58 @@
+# ===================================================
+# サポートLINE自動返信システム .gitignore
+# ===================================================
+
+# --- 認証情報・シークレット ---
+.env
+.line_config.json
+credentials.json
+**/credentials.json
+exclude_names.json
+
+# --- 大容量データファイル ---
+*.tsv
+*.zip
+*.csv
+
+# --- 会話履歴データ（1.5GB超） ---
+公式ライン_会話履歴*/
+
+# --- バックアップ ---
+backup_*/
+*.bak
+
+# --- 一時・空ファイル ---
+コード修正用
+
+# --- コンテキスト出力（一時ファイル） ---
+context/
+
+# --- Python ---
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+*.egg-info/
+
+# --- skillplus-automation ---
+skillplus-automation/.venv/
+skillplus-automation/.env
+skillplus-automation/skill-plus-json*.json
+skillplus-automation/data/*.png
+skillplus-automation/data/*.csv
+skillplus-automation/data/*.json
+skillplus-automation/logs/*.log
+skillplus-automation/logs/*.log.*
+skillplus-automation/.playwright/
+
+# --- OS ---
+.DS_Store
+Thumbs.db
+
+# --- IDE ---
+.cursor/
+.vscode/
+*.swp
+*.swo
+*~
