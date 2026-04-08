@@ -13,6 +13,49 @@ var KB_CACHE_KEY_SLS = 'kb_sls_data';
 var KB_CACHE_KEY_OPS = 'kb_ops_data';
 var KB_CACHE_TTL = 21600; // 6時間（秒）
 
+// ===================================================================
+// 同義語辞書（キーワードマッチの精度向上）
+// キーが検出されたら値の単語群も検索ワードに追加する
+// ===================================================================
+var SYNONYM_MAP = {
+  'ログイン': ['サインイン', 'ログ', '入れない', '開けない', 'パスワード'],
+  'サインイン': ['ログイン'],
+  '解約': ['退会', '辞めたい', 'やめたい', '解除', 'キャンセル'],
+  '退会': ['解約', '辞めたい', 'やめたい'],
+  '作業会': ['もくもく会', '自習室'],
+  'もくもく会': ['作業会'],
+  'グルコン': ['グループコンサル'],
+  'グループコンサル': ['グルコン'],
+  'オリエンテーション': ['オリエン', '初回面談'],
+  'オリエン': ['オリエンテーション', '初回面談'],
+  '1on1': ['ワンオンワン', '面談', 'ゴール設定'],
+  '面談': ['1on1', '相談'],
+  'リスケ': ['日程変更', '予約変更', 'キャンセル'],
+  '日程変更': ['リスケ', '予約変更'],
+  'コース': ['講座', 'レッスン', 'カリキュラム'],
+  '講座': ['コース', 'レッスン'],
+  '受講生サイト': ['マイページ', 'school'],
+  'サクセスラーニング': ['サクラ', 'SL', 'success-learning'],
+  'アクションマップ': ['AM', 'マップ'],
+  '支払い': ['決済', '料金', '請求', '入金'],
+  '分割': ['分割払い', '月払い'],
+  '領収書': ['請求書', '明細'],
+  '進捗': ['進み具合', '進行状況', '状況'],
+  'マーケティング': ['マーケ', '集客'],
+  'デザイン': ['Webデザイン', 'ウェブデザイン'],
+  '広告': ['アド', '広告運用', 'Meta広告', 'Google広告'],
+  '動画': ['動画編集', '映像'],
+  'ライティング': ['コピーライティング', '文章'],
+  'SNS': ['インスタ', 'Instagram', 'TikTok', 'YouTube', 'X'],
+  'AI': ['人工知能', 'ChatGPT', 'Claude', 'Dify', 'Cursor'],
+  '案件': ['仕事', '受注', '営業', '提案'],
+  'ポートフォリオ': ['ポートフォリオサイト', '作品集'],
+  '予約': ['リスケ', '申込', '申し込み'],
+  'スクショ': ['スクリーンショット', '画面'],
+  '不具合': ['バグ', 'エラー', '動かない', '表示されない'],
+  'ロック': ['ロックされ', '閲覧できない', '見れない']
+};
+
 /**
  * ナレッジデータをキャッシュから取得（なければシートから読み込み）
  * @param {string} cacheKey - キャッシュキー
@@ -117,29 +160,31 @@ function reloadKnowledgeBase() {
 
 /**
  * メッセージに関連するナレッジを検索する
- * ハードコードキーワードを使わず、メッセージの単語をナレッジ全文と動的に照合する
+ * キーワード＋同義語展開＋AI抽出キーワードによるハイブリッド検索
  * @param {string} message - お客様からのメッセージ
  * @param {string} customerPlan - 顧客のプラン名（SPS/STD/ELT/PRM）
+ * @param {Array<string>} [aiSearchTerms] - AI分類で抽出された検索キーワード
  * @returns {Object} { faqs: [], studentSite: [], sls: [], ops: [] }
  */
-function searchKnowledge(message, customerPlan) {
+function searchKnowledge(message, customerPlan, aiSearchTerms) {
   if (!message || message.toString().trim() === '') {
     return { faqs: [], studentSite: [], sls: [], ops: [] };
   }
 
   var msg = message.toString().toLowerCase();
-  var msgWords = extractMessageWords(msg);
+  var msgWords = extractMessageWords(msg, aiSearchTerms);
 
   var faqResults = searchFAQ(msg, msgWords);
   var studentSiteResults = searchStudentSite(msg, msgWords);
   var slsResults = searchSLS(msg, msgWords);
   var opsResults = searchOps(msg, msgWords, customerPlan);
 
-  // スコア閾値: 低関連度の結果を除外（キーワード1個だけのマッチを弾く）
-  var MIN_SCORE_FAQ = 4;
-  var MIN_SCORE_SITE = 4;
-  var MIN_SCORE_SLS = 4;
-  var MIN_SCORE_OPS = 4;
+  // AI抽出キーワードがある場合はより精度が高いので閾値を下げる
+  var hasAI = aiSearchTerms && aiSearchTerms.length > 0;
+  var MIN_SCORE_FAQ = hasAI ? 3 : 4;
+  var MIN_SCORE_SITE = hasAI ? 3 : 4;
+  var MIN_SCORE_SLS = hasAI ? 3 : 4;
+  var MIN_SCORE_OPS = hasAI ? 3 : 4;
 
   faqResults = faqResults.filter(function(r) { return r.score >= MIN_SCORE_FAQ; });
   studentSiteResults = studentSiteResults.filter(function(r) { return r.score >= MIN_SCORE_SITE; });
@@ -159,35 +204,61 @@ function searchKnowledge(message, customerPlan) {
 
 /**
  * メッセージから検索用の単語を動的に抽出する
- * 句読点分割に加え、カタカナ・英数字・漢字熟語を個別に抽出して
- * 日本語のスペースなし文から意味のある検索ワードを取り出す
+ * 句読点分割 + カタカナ・英数字・漢字熟語の個別抽出 + 同義語展開
  * @param {string} msg - メッセージ（小文字化済み）
+ * @param {Array<string>} [aiTerms] - AI分類で抽出されたキーワード（あれば優先追加）
  * @returns {Array<string>} 単語配列
  */
-function extractMessageWords(msg) {
+function extractMessageWords(msg, aiTerms) {
   var result = [];
   var seen = {};
 
   function add(w) {
+    w = w.trim();
     if (w.length >= 2 && !seen[w]) {
       seen[w] = true;
       result.push(w);
     }
   }
 
-  var words = msg.split(/[\s、。！？!?\n…・「」『』（）()【】\[\]]+/);
-  for (var i = 0; i < words.length; i++) {
-    add(words[i].trim());
+  // AI抽出キーワード（最優先で追加）
+  if (aiTerms && aiTerms.length > 0) {
+    for (var t = 0; t < aiTerms.length; t++) {
+      add(aiTerms[t].toLowerCase());
+    }
   }
 
+  // 句読点・記号で分割
+  var words = msg.split(/[\s、。！？!?\n…・「」『』（）()【】\[\]]+/);
+  for (var i = 0; i < words.length; i++) {
+    add(words[i]);
+  }
+
+  // カタカナ語（2文字以上）
   var katakana = msg.match(/[\u30A0-\u30FF\u30FC]{2,}/g) || [];
   for (var k = 0; k < katakana.length; k++) add(katakana[k]);
 
+  // 英数字（2文字以上）
   var alpha = msg.match(/[a-zA-Z][a-zA-Z0-9]{1,}/g) || [];
   for (var a = 0; a < alpha.length; a++) add(alpha[a].toLowerCase());
 
+  // 漢字熟語（2文字以上）
   var kanji = msg.match(/[\u4E00-\u9FAF\u3400-\u4DBF]{2,}/g) || [];
   for (var j = 0; j < kanji.length; j++) add(kanji[j]);
+
+  // 同義語展開: 抽出済みワードの同義語を追加
+  var baseWords = result.slice();
+  for (var s = 0; s < baseWords.length; s++) {
+    var word = baseWords[s];
+    for (var key in SYNONYM_MAP) {
+      if (word.indexOf(key.toLowerCase()) !== -1 || key.toLowerCase().indexOf(word) !== -1) {
+        var synonyms = SYNONYM_MAP[key];
+        for (var sy = 0; sy < synonyms.length; sy++) {
+          add(synonyms[sy].toLowerCase());
+        }
+      }
+    }
+  }
 
   return result;
 }

@@ -137,6 +137,81 @@ function trimConvLog_(logText, maxLines) {
 }
 
 /**
+ * トピック対応の会話履歴トリミング
+ * 直近の会話を優先しつつ、現在のメッセージと関連する過去の会話も含める
+ * @param {string} logText - 会話ログテキスト全体
+ * @param {number} recentLines - 直近から取得する行数
+ * @param {Array<string>} [topicWords] - トピック関連キーワード（AI抽出）
+ * @returns {string} トピック対応でトリムされた会話履歴
+ */
+function smartTrimConvLog_(logText, recentLines, topicWords) {
+  if (!logText) return '';
+  var lines = logText.split('\n');
+  if (lines.length <= recentLines) return logText;
+
+  // 直近部分（常に含む）
+  var recentPart = lines.slice(lines.length - recentLines);
+
+  if (!topicWords || topicWords.length === 0) {
+    return recentPart.join('\n');
+  }
+
+  // 古い部分からトピック関連の行を探す
+  var olderLines = lines.slice(0, lines.length - recentLines);
+  var topicRelevant = [];
+  var maxOlderLines = 15; // 古い部分から最大15行
+
+  for (var i = olderLines.length - 1; i >= 0 && topicRelevant.length < maxOlderLines; i--) {
+    var line = olderLines[i].toLowerCase();
+    for (var w = 0; w < topicWords.length; w++) {
+      if (line.indexOf(topicWords[w].toLowerCase()) !== -1) {
+        // この行と前後1行を含める（会話の文脈を保つ）
+        var start = Math.max(0, i - 1);
+        var end = Math.min(olderLines.length, i + 2);
+        for (var j = start; j < end; j++) {
+          if (topicRelevant.indexOf(olderLines[j]) === -1) {
+            topicRelevant.push(olderLines[j]);
+          }
+        }
+        break;
+      }
+    }
+  }
+
+  if (topicRelevant.length === 0) {
+    return recentPart.join('\n');
+  }
+
+  return '--- 関連する過去の会話 ---\n'
+    + topicRelevant.join('\n')
+    + '\n--- 直近の会話 ---\n'
+    + recentPart.join('\n');
+}
+
+/**
+ * 行動ログをAIコンテキスト用にフォーマットする
+ * @param {string} planName - プラン名
+ * @param {string} customerName - 顧客名
+ * @returns {string} AIに渡す行動ログテキスト（空なら空文字）
+ */
+function getActionLogForAI_(planName, customerName) {
+  try {
+    var actionLog = getActionLog_(planName, customerName);
+    if (!actionLog || actionLog.trim() === '') return '';
+
+    var entries = actionLog.split(',');
+    if (entries.length === 0) return '';
+
+    // 直近15件に制限
+    var recent = entries.slice(Math.max(0, entries.length - 15));
+    return recent.map(function(e) { return e.trim(); }).filter(function(e) { return e; }).join('\n');
+  } catch (e) {
+    Logger.log('行動ログ取得エラー: ' + e.message);
+    return '';
+  }
+}
+
+/**
  * 会話ログからF列のテキストを直接取得する
  * @param {string} planName - プラン名
  * @param {string} customerName - 顧客名

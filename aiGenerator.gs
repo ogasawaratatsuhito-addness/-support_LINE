@@ -6,12 +6,12 @@
  */
 
 /**
- * Step 1: メッセージを分類する（タイプ・緊急度・共感要否・応答長）
- * 軽量モデルで高速に実行し、Step 2のモデル選択に使う
+ * Step 1: メッセージを分類する（タイプ・緊急度・共感要否・応答長・検索キーワード）
+ * 軽量モデルで高速に実行。searchTermsでナレッジ検索の精度を向上させる
  * @param {string} customerMessage - お客様からのメッセージ
  * @param {string} customerInfo - 整形済みの顧客情報
  * @param {Object} config - 設定オブジェクト
- * @returns {Object} {messageType, urgency, empathyNeeded, responseLength}
+ * @returns {Object} {messageType, urgency, empathyNeeded, responseLength, searchTerms}
  */
 function classifyMessage(customerMessage, customerInfo, config) {
   var userPrompt = '## 顧客情報\n' + customerInfo + '\n\n'
@@ -20,7 +20,7 @@ function classifyMessage(customerMessage, customerInfo, config) {
   var classifierConfig = {
     apiKey: config.apiKey,
     model: config.modelClassifier || config.model,
-    maxTokens: 200,
+    maxTokens: 300,
     temperature: 0.1
   };
 
@@ -35,7 +35,8 @@ function classifyMessage(customerMessage, customerInfo, config) {
       messageType: parsed.messageType || 'B',
       urgency: parsed.urgency || '中',
       empathyNeeded: parsed.empathyNeeded !== false,
-      responseLength: parsed.responseLength || 'medium'
+      responseLength: parsed.responseLength || 'medium',
+      searchTerms: parsed.searchTerms || []
     };
   } catch (e) {
     Logger.log('メッセージ分類エラー（フォールバック使用）: ' + e.message);
@@ -43,7 +44,8 @@ function classifyMessage(customerMessage, customerInfo, config) {
       messageType: 'B',
       urgency: '中',
       empathyNeeded: true,
-      responseLength: 'medium'
+      responseLength: 'medium',
+      searchTerms: []
     };
   }
 }
@@ -267,9 +269,10 @@ function analyzeIntent(customerMessage, config) {
  * @param {string} staffName - 担当者名
  * @param {string} knowledgeText - ナレッジテキスト
  * @param {string} direction - スタッフからの方向性指示（任意）
+ * @param {string} [actionLog] - 行動ログ（任意）
  * @returns {string} 構築されたプロンプト
  */
-function buildUserPrompt(customerMessage, customerInfo, conversationHistory, staffName, knowledgeText, direction) {
+function buildUserPrompt(customerMessage, customerInfo, conversationHistory, staffName, knowledgeText, direction, actionLog) {
   var prompt = '';
 
   // スタッフからの方向性指示を最上部に配置（最優先）
@@ -306,6 +309,14 @@ function buildUserPrompt(customerMessage, customerInfo, conversationHistory, sta
   prompt += '> 直近のやりとりほど重要。前回の会話の流れを踏まえて回答すること。\n';
   prompt += '> 前回と同じ締めフレーズ・同じ提案の繰返しを避けること。\n\n';
   prompt += conversationHistory + '\n\n';
+
+  // 行動ログ（予約・ログイン・ボタンタップ等の行動履歴）
+  if (actionLog && actionLog.toString().trim() !== '') {
+    prompt += '## 直近の行動履歴\n';
+    prompt += '> この受講生の最近の行動（予約・コース登録・ログイン等）。回答の参考にする。\n';
+    prompt += actionLog + '\n\n';
+  }
+
   prompt += '## 今回のメッセージ\n' + customerMessage + '\n\n';
 
   // ナレッジベースの参考情報
@@ -506,4 +517,176 @@ function postProcessReply(reply) {
   reply = reply.trim();
 
   return reply;
+}
+
+// ===================================================================
+// 統合AI回答生成（コンテキスト収集→分類→検索→生成を最適な順序で実行）
+// ===================================================================
+
+/**
+ * 統合AI回答生成関数
+ * 分類→ナレッジ検索→履歴取得→回答生成を最適な順序で実行する
+ * 分類結果のsearchTermsをナレッジ検索に活用し、検索精度を大幅に向上させる
+ *
+ * @param {Object} params
+ * @param {string} params.message - 受信メッセージ
+ * @param {string} params.customerName - 顧客名
+ * @param {string} params.planName - プラン名
+ * @param {string} params.staffName - 担当者名
+ * @param {Object} params.config - 設定オブジェクト
+ * @param {string} [params.direction] - スタッフからの方向性指示
+ * @param {Object} [params.customerData] - 事前取得済みの顧客データ
+ * @returns {Object} { draft, intentSummary, urgency, action, messageType, classification }
+ */
+function generateReplyFull(params) {
+  var message = params.message;
+  var customerName = params.customerName;
+  var planName = params.planName;
+  var staffName = params.staffName;
+  var config = params.config;
+  var direction = params.direction || '';
+  var customerData = params.customerData || null;
+
+  // === 1. 顧客情報の整形 ===
+  var customerInfo = '（顧客情報なし - データベースに未登録のお客様です）';
+  if (customerData && customerData.found) {
+    customerInfo = formatCustomerInfoForAI(customerData);
+  } else if (customerName && planName && PLAN_SHEET_MAP[planName]) {
+    try {
+      customerData = getCustomerData(customerName, planName);
+      if (customerData && customerData.found) {
+        customerInfo = formatCustomerInfoForAI(customerData);
+      }
+    } catch (e) {
+      Logger.log('顧客データ取得エラー: ' + e.message);
+    }
+  } else if (customerName) {
+    try {
+      var found = findCustomerByName(customerName);
+      if (found) {
+        customerData = getCustomerData(found.name, found.plan);
+        if (customerData && customerData.found) {
+          customerInfo = formatCustomerInfoForAI(customerData);
+          planName = found.plan;
+        }
+      }
+    } catch (e) {
+      Logger.log('顧客名検索エラー: ' + e.message);
+    }
+  }
+
+  // === 2. メッセージ分類（searchTermsも同時取得） ===
+  var classification = classifyMessage(message, customerInfo, config);
+  Logger.log('分類結果: タイプ=' + classification.messageType
+    + ', 緊急度=' + classification.urgency
+    + ', 検索キーワード=' + (classification.searchTerms || []).join(','));
+
+  // === 3. モデル選択 ===
+  var selectedModel = selectModel(classification, customerInfo, config);
+  if (direction && direction.toString().trim() !== '') {
+    selectedModel = config.modelHigh || config.model;
+  }
+  Logger.log('選択モデル: ' + selectedModel);
+
+  // === 4. ナレッジ検索（AI抽出キーワードを活用） ===
+  var knowledgeText = '';
+  try {
+    var knowledgeResults = searchKnowledge(message, planName, classification.searchTerms);
+    knowledgeText = formatKnowledgeForAI(knowledgeResults);
+  } catch (e) {
+    Logger.log('ナレッジ検索エラー: ' + e.message);
+  }
+
+  // === 5. トピック対応の会話履歴取得 ===
+  var conversationHistory = '(履歴なし)';
+  if (planName && customerName) {
+    try {
+      var fullLog = getConvLog_(planName, customerName);
+      if (fullLog) {
+        conversationHistory = smartTrimConvLog_(fullLog, 40, classification.searchTerms);
+      }
+    } catch (e) {
+      Logger.log('会話履歴取得エラー: ' + e.message);
+    }
+  }
+
+  // === 6. 行動ログ取得 ===
+  var actionLog = '';
+  if (planName && customerName) {
+    try {
+      actionLog = getActionLogForAI_(planName, customerName);
+    } catch (e) {
+      Logger.log('行動ログ取得エラー: ' + e.message);
+    }
+  }
+
+  // === 7. 回答生成 ===
+  var responseLengthGuide = {
+    'short': '簡潔に。3〜5文程度。',
+    'medium': '標準。必要な内容を過不足なく。',
+    'long': '丁寧に。相手の状況に寄り添いつつ、必要な情報を網羅。'
+  };
+
+  var typeInstructions = '';
+  if (classification.messageType === 'E') {
+    typeInstructions = '\n★ タイプE判定です。1〜3文で十分です。学習アドバイス・ネクストアクション・サービス案内は一切不要。\n';
+  } else if (classification.messageType === 'A') {
+    typeInstructions = '\n★ タイプA判定です。回答は簡潔に。確認が必要な内容には「確認します」で止めること。メッセージの話題と無関係な学習アドバイスを追加しない。\n';
+  }
+
+  var systemPrompt = config.systemPrompt + '\n\n'
+    + '【今回のメッセージ分類結果】\n'
+    + 'メッセージタイプ: ' + classification.messageType + '\n'
+    + '共感: ' + (classification.empathyNeeded ? '必要' : '不要') + '\n'
+    + '応答の長さ: ' + (responseLengthGuide[classification.responseLength] || responseLengthGuide['medium']) + '\n'
+    + typeInstructions + '\n'
+    + '上記の分類に合った応答スタイルで回答すること。\n\n'
+    + '【出力形式】\n'
+    + '以下のJSON形式で出力してください。JSON以外の文字は含めないでください。\n'
+    + '{\n'
+    + '  "reply": "回答案のテキスト",\n'
+    + '  "intent": "顧客の意図を1行で要約",\n'
+    + '  "urgency": "高 or 中 or 低",\n'
+    + '  "action": "推奨アクション（例: そのまま返信 / 電話でフォロー推奨 / 上長に相談推奨 等）"\n'
+    + '}\n\n'
+    + '【緊急度の判断基準】\n'
+    + '- 高: 退会・解約・返金の要望、強い不満・クレーム、緊急のトラブル\n'
+    + '- 中: 具体的な問題の相談、学習の躓き、支払いに関する質問\n'
+    + '- 低: 一般的な質問、操作方法の確認、挨拶・お礼';
+
+  var userPrompt = buildUserPrompt(message, customerInfo, conversationHistory,
+    staffName, knowledgeText, direction, actionLog);
+
+  var maxTokens = config.maxTokens;
+  if (classification.responseLength === 'short' || classification.messageType === 'E') {
+    maxTokens = Math.min(maxTokens, 500);
+  } else if (classification.messageType === 'A') {
+    maxTokens = Math.min(maxTokens, 1500);
+  }
+
+  var generationConfig = {
+    apiKey: config.apiKey,
+    model: selectedModel,
+    maxTokens: maxTokens,
+    temperature: config.temperature
+  };
+
+  try {
+    var responseText = callOpenAI(systemPrompt, userPrompt, generationConfig);
+    var result = parseAIResponse(responseText);
+    result.messageType = classification.messageType;
+    result.classification = classification;
+    return result;
+  } catch (e) {
+    Logger.log('AI回答生成エラー: ' + e.message);
+    logAIError(e.message, message);
+    return {
+      draft: '【エラー】回答の生成に失敗しました: ' + e.message,
+      intentSummary: '',
+      urgency: classification.urgency || '中',
+      action: '手動で対応してください',
+      messageType: classification.messageType || 'B',
+      classification: classification
+    };
+  }
 }

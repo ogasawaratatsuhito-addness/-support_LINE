@@ -309,37 +309,17 @@ function processSingleMessage(msg, config) {
     Logger.log('AI退会意図あり・キーワードなし → 通常AI生成に進む（行' + msg.row + '）');
   }
 
-  // ---- AI回答生成 ----
+  // ---- AI回答生成（統合フロー: 分類→AI検索キーワード→ナレッジ→履歴→生成） ----
   try {
-    var customerInfo = '（顧客情報なし - データベースに未登録のお客様です）';
-    if (customerData && customerData.found) {
-      customerInfo = formatCustomerInfoForAI(customerData);
-    }
-
-    var conversationHistory = '(履歴なし)';
-    if (planName && customerName) {
-      try {
-        var fullLog = getConvLog_(planName, customerName);
-        if (fullLog) {
-          conversationHistory = trimConvLog_(fullLog, 40);
-        }
-      } catch (e) {
-        Logger.log('会話履歴取得エラー: ' + e.message);
-      }
-    }
-
-    var knowledgeText = '';
-    try {
-      var knowledgeResults = searchKnowledge(customerMessage, planName);
-      knowledgeText = formatKnowledgeForAI(knowledgeResults);
-    } catch (e) {
-      Logger.log('ナレッジ検索エラー: ' + e.message);
-    }
-
-    var aiResult = generateReplyWithAnalysis(
-      customerMessage, customerInfo, conversationHistory,
-      config, staffName, knowledgeText, ''
-    );
+    var aiResult = generateReplyFull({
+      message: customerMessage,
+      customerName: customerName,
+      planName: planName,
+      staffName: staffName,
+      config: config,
+      direction: '',
+      customerData: customerData
+    });
 
     // サポート対応シート: 意図・緊急度・アクションのみ（AI返信案は書かない）
     setCellValue(SHEET_NAMES.SUPPORT, msg.row, COL.INTENT,
@@ -1336,7 +1316,7 @@ function processDailySheetMessages() {
 
 /**
  * 日別シートの1行からAI回答を生成する共通関数
- * 顧客情報・会話履歴・ナレッジを取得してgenerateReplyWithAnalysisを呼ぶ
+ * generateReplyFull を使用して最適な順序でコンテキスト収集→回答生成を行う
  * @param {string} message - 受信メッセージ
  * @param {string} customerName - 顧客名
  * @param {string} plan - プラン名
@@ -1347,58 +1327,14 @@ function processDailySheetMessages() {
 function generateDailyReply_(message, customerName, plan, staff, direction) {
   var config = getConfig();
 
-  // 担当者は手動設定。自動セットしない
-
-  var customerInfo = '（顧客情報なし - データベースに未登録のお客様です）';
-  var customerData = null;
-  if (customerName && plan && PLAN_SHEET_MAP[plan]) {
-    try {
-      customerData = getCustomerData(customerName, plan);
-      if (customerData && customerData.found) {
-        customerInfo = formatCustomerInfoForAI(customerData);
-      }
-    } catch (e) {
-      Logger.log('顧客データ取得エラー: ' + e.message);
-    }
-  } else if (customerName) {
-    try {
-      var found = findCustomerByName(customerName);
-      if (found) {
-        customerData = getCustomerData(found.name, found.plan);
-        if (customerData && customerData.found) {
-          customerInfo = formatCustomerInfoForAI(customerData);
-          plan = found.plan;
-        }
-      }
-    } catch (e) {
-      Logger.log('顧客名検索エラー: ' + e.message);
-    }
-  }
-
-  var conversationHistory = '(履歴なし)';
-  if (plan && customerName) {
-    try {
-      var fullLog = getConvLog_(plan, customerName);
-      if (fullLog) {
-        conversationHistory = trimConvLog_(fullLog, 40);
-      }
-    } catch (e) {
-      Logger.log('会話履歴取得エラー: ' + e.message);
-    }
-  }
-
-  var knowledgeText = '';
-  try {
-    var knowledgeResults = searchKnowledge(message, plan);
-    knowledgeText = formatKnowledgeForAI(knowledgeResults);
-  } catch (e) {
-    Logger.log('ナレッジ検索エラー: ' + e.message);
-  }
-
-  return generateReplyWithAnalysis(
-    message, customerInfo, conversationHistory,
-    config, staff, knowledgeText, direction || ''
-  );
+  return generateReplyFull({
+    message: message,
+    customerName: customerName,
+    planName: plan,
+    staffName: staff,
+    config: config,
+    direction: direction || ''
+  });
 }
 
 // ===================================================================

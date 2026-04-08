@@ -657,7 +657,8 @@ function getClassificationPrompt() {
     + '  "messageType": "A/B/C/D/E のいずれか",\n'
     + '  "urgency": "高/中/低",\n'
     + '  "empathyNeeded": true or false,\n'
-    + '  "responseLength": "short/medium/long"\n'
+    + '  "responseLength": "short/medium/long",\n'
+    + '  "searchTerms": ["回答に必要な情報を検索するためのキーワード3〜5個"]\n'
     + '}\n\n'
     + '■ messageType\n'
     + 'A = 事務的質問（操作方法、コース追加、URL案内、ログイン問題等）\n'
@@ -675,5 +676,11 @@ function getClassificationPrompt() {
     + '■ responseLength\n'
     + 'short = 事務質問の簡単なもの、一言メッセージ\n'
     + 'medium = 一般的な相談、コース案内\n'
-    + 'long = 深い学習相談、復帰相談、複雑な問題\n';
+    + 'long = 深い学習相談、復帰相談、複雑な問題\n\n'
+    + '■ searchTerms\n'
+    + '回答に必要なナレッジ（FAQ、講座、運用情報）を検索するためのキーワードを3〜5個抽出する。\n'
+    + 'メッセージに直接含まれる用語だけでなく、回答に必要な関連トピックも含める。\n'
+    + '例: 「Difyのコースを追加したい」→ ["Dify", "コース追加", "登録リンク", "アクションマップ"]\n'
+    + '例: 「ログインできない」→ ["ログイン", "パスワード", "受講生サイト", "サクセスラーニング"]\n'
+    + '例: 「ありがとう」→ []（ナレッジ不要）\n';
 }
