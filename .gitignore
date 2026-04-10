@@ -39,9 +39,12 @@ venv/
 skillplus-automation/.venv/
 skillplus-automation/.env
 skillplus-automation/skill-plus-json*.json
+skillplus-automation/credentials.json
 skillplus-automation/data/*.png
 skillplus-automation/data/*.csv
 skillplus-automation/data/*.json
+skillplus-automation/data/reply_*.txt
+skillplus-automation/data/browser_state.json
 skillplus-automation/logs/*.log
 skillplus-automation/logs/*.log.*
 skillplus-automation/.playwright/

@@ -172,7 +172,7 @@ function cursorFetchDaily_(params) {
   var lastRow = sheet.getLastRow();
   if (lastRow <= 1) return cursorJsonResponse_({ date: dateStr, count: 0, items: [] });
 
-  var data = sheet.getRange(2, 1, lastRow - 1, DAILY_TOTAL_COLS).getValues();
+  var data = readDailySheetNormalized_(sheet);
   var items = [];
   var contextCache = {};
 
@@ -625,14 +625,15 @@ function cursorDailyReply_(params) {
 
   sheet.getRange(rowNum, DAILY_COL.HUMAN_REPLY).setValue(text);
   sheet.getRange(rowNum, DAILY_COL.STAFF).setValue(staffName);
-  sheet.getRange(rowNum, DAILY_COL.REPLIED).setValue(true);
+  sheet.getRange(rowNum, getActualDailyCol_(sheet, DAILY_COL.REPLIED)).setValue(true);
 
   var ts = Utilities.formatDate(new Date(), 'Asia/Tokyo', 'MM/dd HH:mm');
-  var existing = String(sheet.getRange(rowNum, DAILY_COL.NOTES).getValue());
+  var actualNotesCol = getActualDailyCol_(sheet, DAILY_COL.NOTES);
+  var existing = String(sheet.getRange(rowNum, actualNotesCol).getValue());
   var note = existing
     ? existing + '\n[' + ts + '] Cursorから送信'
     : '[' + ts + '] Cursorから送信';
-  sheet.getRange(rowNum, DAILY_COL.NOTES).setValue(note);
+  sheet.getRange(rowNum, actualNotesCol).setValue(note);
 
   if (customerName && plan) {
     try { updateHistoryWithFinalReply(customerName, plan, text); } catch (e) {}

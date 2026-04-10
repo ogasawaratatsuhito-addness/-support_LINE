@@ -13,11 +13,26 @@ userId→本名マスタ構築スクリプト
 import os
 import re
 import json
+import time
 from datetime import datetime, timedelta
 from collections import defaultdict
 
 import gspread
 from google.oauth2.service_account import Credentials
+
+
+def _retry(fn, max_retries=3, base_wait=60):
+    """API rate limit (429) 対応リトライラッパー"""
+    for attempt in range(max_retries + 1):
+        try:
+            return fn()
+        except gspread.exceptions.APIError as e:
+            if e.response.status_code == 429 and attempt < max_retries:
+                wait = base_wait * (attempt + 1)
+                print(f'    ⏳ API制限 → {wait}秒待機してリトライ ({attempt+1}/{max_retries})')
+                time.sleep(wait)
+            else:
+                raise
 
 # ── 定数 ──
 SUPPORT_SS_ID = '1OHcwXSTrCrHknv1CB_yrxGdqhtAQGTtTCLKsmWvqDW8'
@@ -662,14 +677,17 @@ def save_master(ss, master, need_confirm):
     _apply_master_formatting(ss, ws, master)
     print(f'  「{MASTER_SHEET_NAME}」: {len(master)} 件保存')
 
+    print('  ⏳ API制限回避のため60秒待機...')
+    time.sleep(60)
+
     # ── 要確認シート（確定本名列付き） ──
     confirm_header = ['userId', 'LINE名', 'プラン', '候補本名（複数）', '最終問い合わせ日', '★確定本名（ここに入力）']
 
     # 既存の確定本名を保持するために読み込む
     prev_confirmed = {}
     try:
-        old_ws = ss.worksheet(CONFIRM_SHEET_NAME)
-        old_data = old_ws.get_all_values()
+        old_ws = _retry(lambda: ss.worksheet(CONFIRM_SHEET_NAME))
+        old_data = _retry(lambda: old_ws.get_all_values())
         for row in old_data[1:]:
             if len(row) >= 6 and str(row[5]).strip():
                 prev_confirmed[str(row[0]).strip()] = str(row[5]).strip()
@@ -678,18 +696,18 @@ def save_master(ss, master, need_confirm):
 
     # 要確認がないエントリ（前回確定済み）は除外済みなのでフィルタ不要
     _recreate_sheet(ss, CONFIRM_SHEET_NAME, max(len(need_confirm) + 10, 20), len(confirm_header))
-    cws = ss.worksheet(CONFIRM_SHEET_NAME)
+    cws = _retry(lambda: ss.worksheet(CONFIRM_SHEET_NAME))
 
-    cws.update(range_name='A1', values=[confirm_header], value_input_option='USER_ENTERED')
-    cws.format('A1:F1', {
+    _retry(lambda: cws.update(range_name='A1', values=[confirm_header], value_input_option='USER_ENTERED'))
+    _retry(lambda: cws.format('A1:F1', {
         'textFormat': {'bold': True},
         'backgroundColor': {'red': 1, 'green': 0.88, 'blue': 0.7}
-    })
-    cws.format('F1', {
+    }))
+    _retry(lambda: cws.format('F1', {
         'textFormat': {'bold': True, 'foregroundColorStyle': {'rgbColor': {'red': 0.8, 'green': 0, 'blue': 0}}},
         'backgroundColor': {'red': 1, 'green': 1, 'blue': 0.7}
-    })
-    cws.freeze(rows=1)
+    }))
+    _retry(lambda: cws.freeze(rows=1))
 
     if need_confirm:
         rows = []
@@ -698,19 +716,21 @@ def save_master(ss, master, need_confirm):
             names = ' / '.join(x['name'] for x in c['candidates'])
             confirmed = prev_confirmed.get(uid, '')
             rows.append([uid, c['line_name'], c['plan'], names, c['last_contact'], confirmed])
-        cws.update(range_name='A2', values=rows, value_input_option='USER_ENTERED')
+        _retry(lambda: cws.update(range_name='A2', values=rows, value_input_option='USER_ENTERED'))
         print(f'  「{CONFIRM_SHEET_NAME}」: {len(need_confirm)} 件（うち確定済み: {sum(1 for r in rows if r[5])} 件）')
     else:
         print('  要確認: なし')
 
 
 def _recreate_sheet(ss, name, rows, cols):
-    try:
-        old = ss.worksheet(name)
-        ss.del_worksheet(old)
-    except gspread.exceptions.WorksheetNotFound:
-        pass
-    ss.add_worksheet(title=name, rows=max(rows, 100), cols=cols)
+    def _do():
+        try:
+            old = ss.worksheet(name)
+            ss.del_worksheet(old)
+        except gspread.exceptions.WorksheetNotFound:
+            pass
+        ss.add_worksheet(title=name, rows=max(rows, 100), cols=cols)
+    _retry(_do)
 
 
 def _apply_master_formatting(ss, ws, master):
@@ -745,7 +765,8 @@ def _apply_master_formatting(ss, ws, master):
                 break
 
     for i in range(0, len(reqs), 100):
-        ss.batch_update({'requests': reqs[i:i + 100]})
+        chunk = reqs[i:i + 100]
+        _retry(lambda c=chunk: ss.batch_update({'requests': c}))
 
 
 # ===================================================================

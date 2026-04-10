@@ -137,7 +137,7 @@ function onMasterConfirmEdit(e) {
 
     var ss = e.source;
     var regId = findRegIdByName_(ss, confirmedName, plan);
-    var lstep = regId ? 'https://manager.linestep.net/line/visual?member=' + regId : '';
+    var lstep = buildLstepTalkUrl_(regId);
 
     updateMasterRow_(ss, userId, confirmedName, regId, lstep);
 
@@ -345,13 +345,16 @@ function applyLstepLinks_(sheet, batch) {
  * 引き継ぎ行をチェック → 元の日別シートもチェックされる。
  */
 function syncCheckAcrossDailySheets_(e, sheet, sheetName) {
-  var col = e.range.getColumn();
+  var rawCol = e.range.getColumn();
+  var mappedCol = mapEditColumnToNew_(sheet, rawCol);
   var row = e.range.getRow();
 
-  if (col !== DAILY_COL.REPLIED || row <= 1) return;
+  if (mappedCol !== DAILY_COL.REPLIED || row <= 1) return;
 
   var newValue = e.range.getValue();
-  var rowData = sheet.getRange(row, 1, 1, DAILY_TOTAL_COLS).getValues()[0];
+  var rowNorm = readDailySheetNormalized_(sheet);
+  if (row - 2 >= rowNorm.length) return;
+  var rowData = rowNorm[row - 2];
   var uid = String(rowData[DAILY_COL.USER_ID - 1]).trim();
   var ts = String(rowData[DAILY_COL.TIMESTAMP - 1]).trim();
   var msg = String(rowData[DAILY_COL.MESSAGE - 1]).trim().substring(0, 30);
@@ -371,19 +374,19 @@ function syncCheckAcrossDailySheets_(e, sheet, sheetName) {
     var lastRow = otherSheet.getLastRow();
     if (lastRow <= 1) continue;
 
-    var otherData = otherSheet.getRange(2, 1, lastRow - 1, DAILY_TOTAL_COLS).getValues();
+    var otherData = readDailySheetNormalized_(otherSheet);
     for (var r = 0; r < otherData.length; r++) {
       var oUid = String(otherData[r][DAILY_COL.USER_ID - 1]).trim();
       var oTs = String(otherData[r][DAILY_COL.TIMESTAMP - 1]).trim();
       var oMsg = String(otherData[r][DAILY_COL.MESSAGE - 1]).trim().substring(0, 30);
 
       if (uid && oUid === uid && oTs === ts) {
-        otherSheet.getRange(r + 2, col).setValue(newValue);
+        otherSheet.getRange(r + 2, getActualDailyCol_(otherSheet, DAILY_COL.REPLIED)).setValue(newValue);
         synced++;
         break;
       }
       if (!uid && oTs === ts && oMsg === msg) {
-        otherSheet.getRange(r + 2, col).setValue(newValue);
+        otherSheet.getRange(r + 2, getActualDailyCol_(otherSheet, DAILY_COL.REPLIED)).setValue(newValue);
         synced++;
         break;
       }

@@ -29,6 +29,8 @@ function onOpen() {
     .addItem('選択行をLINEで返信', 'sendLineReply')
     .addSeparator()
     .addItem('本日の返信シートを作成', 'createDailySheet')
+    .addItem('📅 明日の返信シートを作成', 'createTomorrowDailySheet')
+    .addItem('🔄 現在のシートを新レイアウトに変換', 'migrateDailySheetToNewLayout')
     .addItem('📊 ダッシュボード更新', 'updateDashboard')
     .addItem('📊 ダッシュボード自動更新を開始（5分毎）', 'startDashboardAutoRefresh')
     .addItem('📊 ダッシュボード自動更新を停止', 'stopDashboardAutoRefresh')
@@ -63,6 +65,8 @@ function onOpen() {
     .addSeparator()
     .addItem('顧客DB 空行クリーンアップ', 'cleanupDbSheets')
     .addItem('自動アーカイブを設定', 'setupDailyArchiveTrigger')
+    .addSeparator()
+    .addItem('📖 使い方シートを作成', 'createHelpSheet')
     .addSeparator()
     .addItem('設定テスト（API接続確認）', 'testApiConnection')
     .addItem('Lステップ転送テスト', 'testLstepForwarding')
@@ -326,18 +330,39 @@ function createDailySheet() {
     existing.setTabColor('#999999');
   }
 
-  // 過去7日分の日別シートから未返信分を引き継ぎ（共通関数を使用）
+  // 前日の日別シートから未返信分を引き継ぎ
   var unrepliedCarryRows = [];
   try {
-    unrepliedCarryRows = collectUnrepliedFromPast_(ss, sheetName);
+    var yesterday = new Date(now);
+    yesterday.setDate(yesterday.getDate() - 1);
+    var yesterdayName = Utilities.formatDate(yesterday, 'Asia/Tokyo', 'yyyy/MM/dd');
+    var yesterdaySheet = ss.getSheetByName(yesterdayName);
+    if (yesterdaySheet) {
+      var yesterdayData = readDailySheetNormalized_(yesterdaySheet);
+      for (var ur = 0; ur < yesterdayData.length; ur++) {
+        var urReplied = yesterdayData[ur][DAILY_COL.REPLIED - 1];
+        var urMsg = String(yesterdayData[ur][DAILY_COL.MESSAGE - 1] || '').trim();
+        if (urReplied === true || !urMsg) continue;
+
+        var urNotes = String(yesterdayData[ur][DAILY_COL.NOTES - 1] || '').trim();
+        var carryNotes = urNotes ? '[引継] ' + urNotes : '[引継]';
+        var carryRow = [];
+        for (var uc = 0; uc < 11; uc++) carryRow.push(yesterdayData[ur][uc] || '');
+        carryRow.push(false);
+        carryRow.push(false);
+        carryRow.push(carryNotes);
+        while (carryRow.length < DAILY_TOTAL_COLS) carryRow.push('');
+        unrepliedCarryRows.push(carryRow);
+      }
+    }
   } catch (e) {
-    Logger.log('過去未返信取得エラー（無視可）: ' + e.message);
+    Logger.log('前日未返信取得エラー（無視可）: ' + e.message);
   }
 
-  // カットオフ: 7日前（日別シート引き継ぎと同じ範囲）
+  // カットオフ: 前日20時以降
   var cutoff = new Date(now);
-  cutoff.setDate(cutoff.getDate() - 7);
-  cutoff.setHours(0, 0, 0, 0);
+  cutoff.setDate(cutoff.getDate() - 1);
+  cutoff.setHours(20, 0, 0, 0);
 
   // 引き継ぎ済みメッセージのキーセット（重複防止用）
   var carryOverKeys = {};
@@ -357,6 +382,7 @@ function createDailySheet() {
 
   var data = lastRow >= 2 ? supportSheet.getRange(2, 1, lastRow - 1, TOTAL_COLS).getValues() : [];
   var rows = [];
+  var seenKeys = {};
 
   for (var i = 0; i < data.length; i++) {
     var timestamp = data[i][COL.TIMESTAMP - 1];
@@ -372,11 +398,21 @@ function createDailySheet() {
     if (isNaN(msgDate.getTime())) continue;
     if (msgDate < cutoff) continue;
 
-    // 日別シート引き継ぎ分と重複するメッセージはスキップ
     var rowName = String(data[i][COL.NAME - 1] || '').trim();
-    var rowMsg = String(data[i][COL.MESSAGE - 1] || '').trim().substring(0, 50);
-    var rowKey = rowName + '|' + rowMsg;
-    if (carryOverKeys[rowKey]) continue;
+    var rowMsg = String(data[i][COL.MESSAGE - 1] || '').trim().substring(0, 80);
+    var rowUserId = String(data[i][COL.USER_ID - 1] || '').trim();
+
+    // 日別シート引き継ぎ分と重複するメッセージはスキップ
+    var carryKey = rowName + '|' + rowMsg.substring(0, 50);
+    if (carryOverKeys[carryKey]) continue;
+
+    // サポート対応シート内の同一メッセージ重複をスキップ
+    var dedupKey = (rowUserId || rowName) + '|' + rowMsg;
+    if (seenKeys[dedupKey]) {
+      Logger.log('createDailySheet: 重複行スキップ: ' + dedupKey.substring(0, 60));
+      continue;
+    }
+    seenKeys[dedupKey] = true;
 
     rows.push(data[i]);
   }
@@ -431,7 +467,9 @@ function createDailySheet() {
         customerName = masterEntry.name;
         lineName = masterEntry.lineName || lineName;
         plan = masterEntry.plan || plan;
-        lstepLink = masterEntry.lstep || '';
+        lstepLink = masterEntry.regId
+          ? buildLstepTalkUrl_(masterEntry.regId)
+          : (masterEntry.lstep || '');
       }
     }
 
@@ -444,7 +482,7 @@ function createDailySheet() {
           : findCustomerByName(lookupName);
         if (custForLink && custForLink.found !== false) {
           if (custForLink.registerId) {
-            lstepLink = 'https://manager.linestep.net/line/visual?member=' + custForLink.registerId;
+            lstepLink = buildLstepTalkUrl_(custForLink.registerId);
           }
           if (!resolvedUserId && custForLink.lstepId) {
             resolvedUserId = custForLink.lstepId;
@@ -455,7 +493,7 @@ function createDailySheet() {
 
     dailyRows.push([
       staff, '', plan, resolvedUserId, ts, customerName, lineName,
-      message, intentDisplay, aiReply, '', false, notes
+      message, intentDisplay, aiReply, '', false, false, notes
     ]);
     lstepLinks.push(lstepLink);
   }
@@ -464,7 +502,11 @@ function createDailySheet() {
   // 過去の未返信分を先頭に挿入（共通関数で構築済み）
   if (unrepliedCarryRows.length > 0) {
     var carryLinks = [];
-    for (var cl = 0; cl < unrepliedCarryRows.length; cl++) carryLinks.push('');
+    for (var cl = 0; cl < unrepliedCarryRows.length; cl++) {
+      while (unrepliedCarryRows[cl].length < DAILY_TOTAL_COLS) unrepliedCarryRows[cl].push('');
+      if (unrepliedCarryRows[cl].length > DAILY_TOTAL_COLS) unrepliedCarryRows[cl] = unrepliedCarryRows[cl].slice(0, DAILY_TOTAL_COLS);
+      carryLinks.push('');
+    }
     lstepLinks = carryLinks.concat(lstepLinks);
     dailyRows = unrepliedCarryRows.concat(dailyRows);
   }
@@ -477,18 +519,19 @@ function createDailySheet() {
 
   dailySheet.getRange(2, 1, dailyRows.length, DAILY_COLS).setValues(dailyRows);
   dailySheet.getRange(2, DAILY_COL.TIMESTAMP, dailyRows.length, 1).setNumberFormat('MM/dd HH:mm');
+  dailySheet.getRange(2, DAILY_COL.TEMP_REPLY, dailyRows.length, 1).insertCheckboxes();
   dailySheet.getRange(2, DAILY_COL.REPLIED, dailyRows.length, 1).insertCheckboxes();
 
-  // ---- N列: 経過時間の数式（リアルタイム自動更新） ----
+  // ---- O列: 経過時間の数式（リアルタイム自動更新） ----
   var elapsedFormulas = [];
   for (var ef = 0; ef < dailyRows.length; ef++) {
     var rowNum = ef + 2;
-    elapsedFormulas.push(['=IF(L' + rowNum + '=TRUE,"済",IF(E' + rowNum + '="","",IF(INT((NOW()-E' + rowNum + ')*24)>0,INT((NOW()-E' + rowNum + ')*24)&"h",INT((NOW()-E' + rowNum + ')*24*60)&"m")))']);
+    elapsedFormulas.push(['=IF(M' + rowNum + '=TRUE,"済",IF(E' + rowNum + '="","",IF(INT((NOW()-E' + rowNum + ')*24)>0,INT((NOW()-E' + rowNum + ')*24)&"h",INT((NOW()-E' + rowNum + ')*24*60)&"m")))']);
   }
-  dailySheet.getRange(2, 14, dailyRows.length, 1).setValues(elapsedFormulas);
+  dailySheet.getRange(2, 15, dailyRows.length, 1).setValues(elapsedFormulas);
 
-  // ---- 列幅一括設定（A担当者 B引継 Cプラン DuserId E時間 F本名 GLINE名 H問合せ I意図 JAI案 K返信 L済み Mメモ N経過） ----
-  var colWidths = [70, 70, 35, 10, 85, 85, 85, 250, 110, 250, 250, 45, 100, 45];
+  // ---- 列幅一括設定（A担当者 B引継 Cプラン DuserId E時間 F本名 GLINE名 H問合せ I意図 JAI案 K返信 L一時返信 M済み Nメモ O経過） ----
+  var colWidths = [70, 70, 35, 10, 85, 85, 85, 250, 110, 250, 250, 45, 45, 100, 45];
   for (var cw = 0; cw < colWidths.length; cw++) {
     dailySheet.setColumnWidth(cw + 1, colWidths[cw]);
   }
@@ -595,6 +638,237 @@ function createDailySheet() {
   }
 }
 
+
+/**
+ * 明日の返信シートを前もって作成する
+ * 今日の未返信分を引き継いだ状態で明日のシートを準備できる
+ */
+function createTomorrowDailySheet() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var tomorrow = new Date();
+  tomorrow.setDate(tomorrow.getDate() + 1);
+  var tomorrowName = Utilities.formatDate(tomorrow, 'Asia/Tokyo', 'yyyy/MM/dd');
+
+  var existing = ss.getSheetByName(tomorrowName);
+  if (existing) {
+    SpreadsheetApp.getUi().alert('シート「' + tomorrowName + '」は既に存在します。');
+    return;
+  }
+
+  var dailySheet;
+  try {
+    dailySheet = ss.insertSheet(tomorrowName);
+  } catch (e) {
+    SpreadsheetApp.getUi().alert('シート作成エラー: ' + e.message);
+    return;
+  }
+
+  try {
+    var headerWithElapsed = DAILY_HEADER.concat(['経過']);
+    dailySheet.getRange(1, 1, 1, headerWithElapsed.length).setValues([headerWithElapsed]);
+    dailySheet.getRange(1, 1, 1, headerWithElapsed.length)
+      .setFontWeight('bold')
+      .setBackground('#1a237e')
+      .setFontColor('#ffffff');
+    dailySheet.setFrozenRows(1);
+
+    // 列幅一括設定
+    var colWidths = [70, 70, 35, 10, 85, 85, 85, 250, 110, 250, 250, 45, 45, 100, 45];
+    for (var cw = 0; cw < colWidths.length; cw++) {
+      dailySheet.setColumnWidth(cw + 1, colWidths[cw]);
+    }
+    dailySheet.hideColumns(DAILY_COL.USER_ID);
+
+    // 過去の未返信を引き継ぎ
+    var unrepliedRows = [];
+    try {
+      unrepliedRows = collectUnrepliedFromPast_(ss, tomorrowName);
+    } catch (e) {
+      Logger.log('明日シート: 未返信取得エラー（無視可）: ' + e.message);
+    }
+
+    if (unrepliedRows.length > 0) {
+      // 各行が14列であることを保証
+      for (var fix = 0; fix < unrepliedRows.length; fix++) {
+        while (unrepliedRows[fix].length < DAILY_TOTAL_COLS) unrepliedRows[fix].push('');
+        if (unrepliedRows[fix].length > DAILY_TOTAL_COLS) unrepliedRows[fix] = unrepliedRows[fix].slice(0, DAILY_TOTAL_COLS);
+      }
+
+      dailySheet.getRange(2, 1, unrepliedRows.length, DAILY_TOTAL_COLS).setValues(unrepliedRows);
+      dailySheet.getRange(2, DAILY_COL.TEMP_REPLY, unrepliedRows.length, 1).insertCheckboxes();
+      dailySheet.getRange(2, DAILY_COL.REPLIED, unrepliedRows.length, 1).insertCheckboxes();
+      dailySheet.getRange(2, DAILY_COL.TIMESTAMP, unrepliedRows.length, 1).setNumberFormat('MM/dd HH:mm');
+
+      // 経過時間数式
+      var elapsedFormulas = [];
+      for (var ef = 0; ef < unrepliedRows.length; ef++) {
+        var r = ef + 2;
+        elapsedFormulas.push([
+          '=IF(M' + r + '=TRUE,"済",IF(E' + r + '="","",IF(INT((NOW()-E' + r + ')*24)>=1,INT((NOW()-E' + r + ')*24)&"h"&TEXT(MOD(INT((NOW()-E' + r + ')*1440),60),"00")&"m",INT((NOW()-E' + r + ')*1440)&"m")))'
+        ]);
+      }
+      dailySheet.getRange(2, 15, unrepliedRows.length, 1).setValues(elapsedFormulas);
+
+      try { dailySheet.setRowHeightsForced(2, unrepliedRows.length, DAILY_ROW_HEIGHT); } catch (_) {}
+      dailySheet.getRange(2, 1, unrepliedRows.length, DAILY_TOTAL_COLS).setWrapStrategy(SpreadsheetApp.WrapStrategy.CLIP);
+
+      // LINE名にLステップリンクをハイパーリンク埋込
+      try {
+        var masterMap = getMasterMapCached_();
+        for (var lk = 0; lk < unrepliedRows.length; lk++) {
+          var lkUserId = String(unrepliedRows[lk][DAILY_COL.USER_ID - 1] || '').trim();
+          var lkCustName = String(unrepliedRows[lk][DAILY_COL.NAME - 1] || '').trim();
+          var lkLineName = String(unrepliedRows[lk][DAILY_COL.LINE_NAME - 1] || '').trim();
+          var lkPlan = String(unrepliedRows[lk][DAILY_COL.PLAN - 1] || '').trim();
+          var lkUrl = '';
+
+          if (lkUserId && masterMap[lkUserId]) {
+            var me = masterMap[lkUserId];
+            lkUrl = me.regId ? buildLstepTalkUrl_(me.regId) : (me.lstep || '');
+          }
+          if (!lkUrl) {
+            try {
+              var cfl = lkPlan && PLAN_SHEET_MAP[lkPlan]
+                ? getCustomerData(lkCustName || lkLineName, lkPlan)
+                : findCustomerByName(lkCustName || lkLineName);
+              if (cfl && cfl.found !== false && cfl.registerId) {
+                lkUrl = buildLstepTalkUrl_(cfl.registerId);
+              }
+            } catch (_) {}
+          }
+
+          if (lkUrl && lkLineName) {
+            try {
+              var richText = SpreadsheetApp.newRichTextValue()
+                .setText(lkLineName).setLinkUrl(lkUrl).build();
+              dailySheet.getRange(lk + 2, DAILY_COL.LINE_NAME).setRichTextValue(richText).setFontColor('#1155cc');
+            } catch (_) {}
+          }
+        }
+      } catch (_) {}
+
+      // 分類色 + プラン色
+      for (var h = 0; h < unrepliedRows.length; h++) {
+        var rowPlan = String(unrepliedRows[h][DAILY_COL.PLAN - 1]).trim();
+        var rowIntent = String(unrepliedRows[h][DAILY_COL.INTENT - 1]).trim();
+
+        if (rowIntent.indexOf('🔴') === 0) {
+          dailySheet.getRange(h + 2, 1, 1, DAILY_TOTAL_COLS)
+            .setBackground('#cc0000').setFontColor('#ffffff').setFontWeight('bold');
+          continue;
+        }
+
+        try {
+          var rowMsg = String(unrepliedRows[h][DAILY_COL.MESSAGE - 1]).trim();
+          if (rowMsg) {
+            var quickCls = preFilterTemplate(rowMsg);
+            if (quickCls && quickCls !== 'NONE' && quickCls !== 'E1') {
+              applyClassificationColor_(dailySheet, h + 2, quickCls);
+            }
+          }
+        } catch (_) {}
+
+        var planCell = dailySheet.getRange(h + 2, DAILY_COL.PLAN);
+        if (rowPlan === 'PRM') planCell.setBackground('#ffe0b2').setFontWeight('bold');
+        else if (rowPlan === 'STD') planCell.setBackground('#bbdefb').setFontWeight('bold');
+        else if (rowPlan === 'ELT') planCell.setBackground('#c8e6c9').setFontWeight('bold');
+        else if (rowPlan === 'SPS') planCell.setBackground('#ffcdd2').setFontWeight('bold');
+      }
+
+      // 担当者プルダウン
+      try {
+        var staffRule = buildStaffValidationRule_();
+        if (staffRule) {
+          dailySheet.getRange(2, DAILY_COL.STAFF, unrepliedRows.length, 1).setDataValidation(staffRule);
+          dailySheet.getRange(2, DAILY_COL.HANDOFF, unrepliedRows.length, 1).setDataValidation(staffRule);
+        }
+      } catch (_) {}
+    }
+
+    // グレーアウトルール + タブ色
+    try { applyDailySheetGrayOutRule_(dailySheet); } catch (_) {}
+    dailySheet.setTabColor('#4285f4');
+
+    SpreadsheetApp.getUi().alert(
+      '「' + tomorrowName + '」シートを作成しました。\n\n'
+      + '未返信引き継ぎ: ' + unrepliedRows.length + '件\n\n'
+      + '※ 明日の朝、「朝の準備」を実行すると\n  新着メッセージの同期＋AI生成が行われます。'
+    );
+  } catch (e) {
+    Logger.log('createTomorrowDailySheet エラー: ' + e.message + '\n' + (e.stack || ''));
+    SpreadsheetApp.getUi().alert(
+      'シート「' + tomorrowName + '」は作成されましたが、エラーが発生しました。\n\n'
+      + 'エラー: ' + e.message + '\n\n'
+      + '「🔄 シートをリフレッシュ」で修復できる場合があります。'
+    );
+  }
+}
+
+/**
+ * 現在アクティブな日別シートを新レイアウト（14列: L=一時返信）に変換する
+ * 旧レイアウト（13列: L=済み）のシートにL列を挿入し、既存データを維持する
+ */
+function migrateDailySheetToNewLayout() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sheet = ss.getActiveSheet();
+  var sheetName = sheet.getName();
+
+  if (!/^\d{4}\/\d{2}\/\d{2}$/.test(sheetName)) {
+    SpreadsheetApp.getUi().alert('日別シート（YYYY/MM/DD形式）を開いてから実行してください。');
+    return;
+  }
+
+  if (isDailySheetNewLayout_(sheet)) {
+    SpreadsheetApp.getUi().alert('このシートは既に新レイアウト（L=一時返信）です。変換不要です。');
+    return;
+  }
+
+  var lastRow = sheet.getLastRow();
+
+  // L列（旧:済み）の前に列を挿入 → 旧L列以降が右にずれる
+  sheet.insertColumnAfter(11);
+
+  // 新L列（一時返信）のヘッダーを設定
+  sheet.getRange(1, 12).setValue('一時返信')
+    .setFontWeight('bold')
+    .setBackground('#1a237e')
+    .setFontColor('#ffffff');
+
+  // 新L列にチェックボックスを挿入
+  if (lastRow >= 2) {
+    sheet.getRange(2, 12, lastRow - 1, 1).insertCheckboxes();
+  }
+
+  // 列幅設定（新L列=一時返信: 45px）
+  sheet.setColumnWidth(12, 45);
+
+  // グレーアウトルールを更新（旧$L2 → 新$M2）
+  applyDailySheetGrayOutRule_(sheet);
+
+  // 経過時間数式を更新（旧L参照 → 新M参照、旧N列(14) → 新O列(15)）
+  if (lastRow >= 2) {
+    var dataRows = lastRow - 1;
+    // 経過列が旧14列目→新15列目に移動済み（insertColumnAfterで自動シフト）
+    // ただし数式内のL参照はMに更新が必要
+    for (var r = 2; r <= lastRow; r++) {
+      try {
+        sheet.getRange(r, 15).setFormula(
+          '=IF(M' + r + '=TRUE,"済",IF(E' + r + '="","",IF(INT((NOW()-E' + r + ')*24)>=1,INT((NOW()-E' + r + ')*24)&"h"&TEXT(MOD(INT((NOW()-E' + r + ')*1440),60),"00")&"m",INT((NOW()-E' + r + ')*1440)&"m")))'
+        );
+      } catch (_) {}
+    }
+  }
+
+  SpreadsheetApp.getUi().alert(
+    '「' + sheetName + '」を新レイアウトに変換しました。\n\n'
+    + '・L列: 一時返信（新規追加）\n'
+    + '・M列: 済み（旧L列）\n'
+    + '・N列: メモ（旧M列）\n'
+    + '・O列: 経過（旧N列）\n\n'
+    + 'チェックボックス・書式・リンクは維持されています。'
+  );
+}
+
 // ===================================================================
 // ワンクリック操作（日常業務の効率化）
 // ===================================================================
@@ -610,9 +884,24 @@ function morningSetup() {
   var ss = SpreadsheetApp.getActiveSpreadsheet();
   var today = Utilities.formatDate(new Date(), 'Asia/Tokyo', 'yyyy/MM/dd');
 
+  try {
+    ss.toast('朝の準備を開始します...', '☀️', 30);
+  } catch (_) {}
+
   // ① シート作成 or 同期
   var sheet = ss.getSheetByName(today);
   if (sheet) {
+    // 旧レイアウトなら先に変換
+    try {
+      if (!isDailySheetNewLayout_(sheet)) {
+        ss.setActiveSheet(sheet);
+        migrateDailySheetToNewLayout();
+        sheet = ss.getSheetByName(today);
+      }
+    } catch (e) {
+      Logger.log('朝の準備: レイアウト変換エラー（無視可）: ' + e.message);
+    }
+
     try {
       var supportSheet = ss.getSheetByName(SHEET_NAMES.SUPPORT);
       if (supportSheet) {
@@ -622,7 +911,12 @@ function morningSetup() {
       Logger.log('朝の準備: 同期エラー（無視可）: ' + e.message);
     }
   } else {
-    createDailySheet();
+    try {
+      createDailySheet();
+    } catch (e) {
+      Logger.log('朝の準備: シート作成エラー: ' + e.message);
+      try { ss.toast('シート作成エラー: ' + e.message, 'エラー', 5); } catch (_) {}
+    }
   }
 
   // 同期/作成後にシートを再取得
@@ -687,6 +981,14 @@ function morningSetup() {
 
   // ④ サマリー表示
   showDailySummary_(sheet, today);
+
+  // ⑤ ダッシュボード更新 + 自動更新トリガー確認
+  try {
+    updateDashboardForDates_(true);
+    ensureDashboardAutoRefresh_();
+  } catch (e) {
+    Logger.log('朝の準備: ダッシュボード更新エラー（無視可）: ' + e.message);
+  }
 }
 
 /**
@@ -722,17 +1024,17 @@ function refreshDailySheet() {
   // 2. E列の表示形式
   sheet.getRange(2, DAILY_COL.TIMESTAMP, n, 1).setNumberFormat('MM/dd HH:mm');
 
-  // 3. N列: 経過時間の数式を全行に再設定
+  // 3. O列: 経過時間の数式を全行に再設定
   try {
-    if (sheet.getLastColumn() < 14) sheet.insertColumnAfter(13);
+    if (sheet.getLastColumn() < 15) sheet.insertColumnAfter(14);
     var elapsedFormulas = [];
     for (var ef = 0; ef < n; ef++) {
       var r = ef + 2;
       elapsedFormulas.push([
-        '=IF(L' + r + '=TRUE,"済",IF(E' + r + '="","",IF(INT((NOW()-E' + r + ')*24)>=1,INT((NOW()-E' + r + ')*24)&"h"&TEXT(MOD(INT((NOW()-E' + r + ')*1440),60),"00")&"m",INT((NOW()-E' + r + ')*1440)&"m")))'
+        '=IF(M' + r + '=TRUE,"済",IF(E' + r + '="","",IF(INT((NOW()-E' + r + ')*24)>=1,INT((NOW()-E' + r + ')*24)&"h"&TEXT(MOD(INT((NOW()-E' + r + ')*1440),60),"00")&"m",INT((NOW()-E' + r + ')*1440)&"m")))'
       ]);
     }
-    sheet.getRange(2, 14, n, 1).setValues(elapsedFormulas);
+    sheet.getRange(2, 15, n, 1).setValues(elapsedFormulas);
   } catch (_) {}
 
   // 4. 分類色 + プラン色の再適用
@@ -775,6 +1077,9 @@ function refreshDailySheet() {
 
   // 7. サマリー表示
   showDailySummary_(sheet, sheetName);
+
+  // 8. ダッシュボード更新
+  try { updateDashboardForDates_(true); } catch (_) {}
 }
 
 function sendAIReplyAsIs() {
@@ -925,6 +1230,7 @@ function syncDailySheetFromSupport_(ss, dailySheet, supportSheet) {
     if (newCarryRows.length > 0) {
       var startRow = dailyLastRow < 2 ? 2 : dailyLastRow + 1;
       dailySheet.getRange(startRow, 1, newCarryRows.length, DAILY_TOTAL_COLS).setValues(newCarryRows);
+      dailySheet.getRange(startRow, DAILY_COL.TEMP_REPLY, newCarryRows.length, 1).insertCheckboxes();
       dailySheet.getRange(startRow, DAILY_COL.REPLIED, newCarryRows.length, 1).insertCheckboxes();
       carryOverAdded = newCarryRows.length;
       dailyLastRow = startRow + newCarryRows.length - 1;
@@ -985,7 +1291,7 @@ function syncDailySheetFromSupport_(ss, dailySheet, supportSheet) {
       var syncUserId = supportData[i][COL.USER_ID - 1] || '';
       newRows.push([
         staff, '', plan, syncUserId, ts, custName, lineName,
-        message, intentDisplay, aiReply, '', false, ''
+        message, intentDisplay, aiReply, '', false, false, ''
       ]);
     }
   }
@@ -1009,6 +1315,7 @@ function syncDailySheetFromSupport_(ss, dailySheet, supportSheet) {
     var insertStart = dailySheet.getLastRow() + 1;
     if (insertStart < 2) insertStart = 2;
     dailySheet.getRange(insertStart, 1, newRows.length, DAILY_TOTAL_COLS).setValues(newRows);
+    dailySheet.getRange(insertStart, DAILY_COL.TEMP_REPLY, newRows.length, 1).insertCheckboxes();
     dailySheet.getRange(insertStart, DAILY_COL.REPLIED, newRows.length, 1).insertCheckboxes();
     addedCount = newRows.length;
   }
@@ -1089,44 +1396,12 @@ function doPost(e) {
       ).setMimeType(ContentService.MimeType.JSON);
     }
 
-    // ---- 重複Webhook検知（全イベントタイプ対応） ----
-    // isMessageProcessed/markMessageProcessed は内部で 'msg_' プレフィックスを付与するため
-    // ここではプレフィックスなしのIDを渡す
-    var isDuplicate = false;
-    var eventIds = [];
-    for (var i = 0; i < json.events.length; i++) {
-      var ev = json.events[i];
-      var eid = '';
-      if (ev && ev.message && ev.message.id) {
-        eid = ev.message.id;
-      } else if (ev && ev.webhookEventId) {
-        eid = 'evt_' + ev.webhookEventId;
-      } else if (ev && ev.timestamp) {
-        eid = 'ts_' + (ev.source ? ev.source.userId || '' : '') + '_' + ev.timestamp;
-      }
-      if (eid) {
-        eventIds.push(eid);
-        if (isMessageProcessed(eid)) {
-          isDuplicate = true;
-        }
-      }
-    }
-
-    if (isDuplicate) {
-      return ContentService.createTextOutput(
-        JSON.stringify({ status: 'ok' })
-      ).setMimeType(ContentService.MimeType.JSON);
-    }
-
-    for (var j = 0; j < eventIds.length; j++) {
-      markMessageProcessed(eventIds[j]);
-    }
-
     // Lステップの「LINE Webhook転送設定」経由でGASに届くため、
     // GASからLステップへの再転送は不要（実行すると無限ループになる）
     // forwardToLstep(e.postData.contents, webhookPlan);
 
     // ---- 排他制御: 同時Webhookによるデータ競合を防止 ----
+    // 重複チェックもロック内で実行し、TOCTOU競合を防止する
     var lock = LockService.getScriptLock();
     try {
       lock.waitLock(30000);
@@ -1139,6 +1414,21 @@ function doPost(e) {
 
     try {
       json.events.forEach(function(event) {
+        // ---- イベント単位の重複チェック（ロック内で実行） ----
+        var eid = '';
+        if (event && event.message && event.message.id) {
+          eid = event.message.id;
+        } else if (event && event.webhookEventId) {
+          eid = 'evt_' + event.webhookEventId;
+        } else if (event && event.timestamp) {
+          eid = 'ts_' + (event.source ? event.source.userId || '' : '') + '_' + event.timestamp;
+        }
+        if (eid && isMessageProcessed(eid)) {
+          Logger.log('重複イベントスキップ: ' + eid);
+          return;
+        }
+        if (eid) markMessageProcessed(eid);
+
         // グループIDを自動検出して設定シートに記録
         if (event && event.source && event.source.type === 'group' && event.source.groupId) {
           try { saveDetectedGroupId_(event.source.groupId); } catch (_) {}
@@ -2161,10 +2451,10 @@ function formatDailySheet() {
         ? getCustomerData(name, rowPlan)
         : findCustomerByName(name);
       if (cust && cust.found !== false && cust.registerId) {
-        var url = 'https://manager.linestep.net/line/visual?member=' + cust.registerId;
+        var fmtUrl = buildLstepTalkUrl_(cust.registerId);
         var richText = SpreadsheetApp.newRichTextValue()
           .setText(lineName)
-          .setLinkUrl(url)
+          .setLinkUrl(fmtUrl)
           .build();
         sheet.getRange(lk + 2, DAILY_COL.LINE_NAME).setRichTextValue(richText).setFontColor('#1155cc');
         linkAdded++;
@@ -2320,7 +2610,7 @@ function repairDailySheet() {
           richTextUpdates.push({
             row: r + 2,
             lineName: cust.lineName || dVal,
-            url: 'https://manager.linestep.net/line/visual?member=' + cust.registerId
+            url: buildLstepTalkUrl_(cust.registerId)
           });
         }
       }
@@ -2343,8 +2633,8 @@ function repairDailySheet() {
 
   // ==== 書式設定（一括） ====
   sheet.getRange(1, 1, 1, DAILY_TOTAL_COLS).setValues([DAILY_HEADER]);
-  // 列幅: A担当者 B引継 Cプラン DuserId E時間 F本名 GLINE名 H問合せ I意図 JAI案 K返信 L済み Mメモ
-  var colWidths = [70, 70, 35, 10, 100, 85, 85, 250, 110, 250, 250, 45, 100];
+  // 列幅: A担当者 B引継 Cプラン DuserId E時間 F本名 GLINE名 H問合せ I意図 JAI案 K返信 L一時返信 M済み Nメモ
+  var colWidths = [70, 70, 35, 10, 100, 85, 85, 250, 110, 250, 250, 45, 45, 100];
   for (var w = 0; w < colWidths.length; w++) {
     sheet.setColumnWidth(w + 1, colWidths[w]);
   }
@@ -2399,7 +2689,7 @@ function applyDailySheetGrayOutRule_(sheet) {
       var criteria = existingRules[i].getBooleanCondition().getCriteriaValues();
       var isOldGray = false;
       for (var c = 0; c < criteria.length; c++) {
-        if (/=\$[K-N]2=TRUE/.test(criteria[c])) {
+        if (/=\$[K-O]2=TRUE/.test(criteria[c])) {
           isOldGray = true;
           break;
         }
@@ -2410,14 +2700,23 @@ function applyDailySheetGrayOutRule_(sheet) {
     }
   }
 
-  // 新しいグレーアウトルールを先頭に追加
-  var grayRule = SpreadsheetApp.newConditionalFormatRule()
+  // 一時返信チェック済み → 薄グレー（対応中だがまだ完了ではない）
+  var tempReplyRule = SpreadsheetApp.newConditionalFormatRule()
     .whenFormulaSatisfied('=$L2=TRUE')
+    .setBackground('#f0f0f0')
+    .setFontColor('#888888')
+    .setRanges([fullRange])
+    .build();
+
+  // 済みチェック済み → 濃グレー（完了）
+  var grayRule = SpreadsheetApp.newConditionalFormatRule()
+    .whenFormulaSatisfied('=$M2=TRUE')
     .setBackground('#d9d9d9')
     .setFontColor('#999999')
     .setRanges([fullRange])
     .build();
 
+  cleanedRules.unshift(tempReplyRule);
   cleanedRules.unshift(grayRule);
   sheet.setConditionalFormatRules(cleanedRules);
 }
@@ -4251,6 +4550,249 @@ function stopDashboardAutoRefresh() {
   if (removed > 0) {
     SpreadsheetApp.getActiveSpreadsheet().toast('ダッシュボード自動更新を停止しました', '完了', 3);
   }
+}
+
+/**
+ * ダッシュボード自動更新トリガーが存在しなければ自動作成する
+ * morningSetup から呼ばれ、トリガーが消えていた場合に復元する
+ */
+function ensureDashboardAutoRefresh_() {
+  var triggers = ScriptApp.getProjectTriggers();
+  for (var i = 0; i < triggers.length; i++) {
+    if (triggers[i].getHandlerFunction() === 'updateDashboardAuto_') {
+      return;
+    }
+  }
+  ScriptApp.newTrigger('updateDashboardAuto_')
+    .timeBased()
+    .everyMinutes(5)
+    .create();
+  Logger.log('ダッシュボード自動更新トリガーを復元しました');
+}
+
+// ===================================================================
+// 使い方シート
+// ===================================================================
+
+/**
+ * サポートLINE操作ガイドシートを作成する
+ * 上から読んでいけば一通りの操作がわかるストーリー形式
+ */
+function createHelpSheet() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var helpName = '📖 使い方ガイド';
+  var existing = ss.getSheetByName(helpName);
+  if (existing) {
+    ss.deleteSheet(existing);
+  }
+
+  var sheet = ss.insertSheet(helpName, 0);
+  sheet.setTabColor('#1565c0');
+
+  var W = 2;
+
+  var sec = function(r, title, bg) {
+    sheet.getRange(r, 1, 1, W).merge().setValue(title)
+      .setFontSize(14).setFontWeight('bold').setFontColor('#ffffff').setBackground(bg)
+      .setVerticalAlignment('middle');
+    sheet.setRowHeight(r, 36);
+  };
+
+  var sub = function(r, title, bg) {
+    sheet.getRange(r, 1, 1, W).merge().setValue(title)
+      .setFontSize(11).setFontWeight('bold').setBackground(bg);
+    sheet.setRowHeight(r, 28);
+  };
+
+  var txt = function(r, text) {
+    sheet.getRange(r, 1, 1, W).merge().setValue(text).setWrap(true)
+      .setVerticalAlignment('top');
+  };
+
+  var pair = function(r, label, desc) {
+    sheet.getRange(r, 1).setValue(label).setFontWeight('bold');
+    sheet.getRange(r, 2).setValue(desc).setWrap(true);
+  };
+
+  var r = 1;
+
+  // =========== タイトル ===========
+  sheet.getRange(r, 1, 1, W).merge()
+    .setValue('サポートLINE 返信シート ─ 操作ガイド')
+    .setFontSize(18).setFontWeight('bold').setFontColor('#1565c0')
+    .setBackground('#e3f2fd');
+  sheet.setRowHeight(r, 50);
+  r++;
+  txt(r, 'このシートを上から順に読めば、日々のサポート対応の流れがわかります。\n困ったときはここに戻ってきてください。');
+  sheet.setRowHeight(r, 40);
+  r += 2;
+
+  // =========== STEP 1: 朝の準備 ===========
+  sec(r, 'STEP 1 ─ 朝いちばんにやること', '#1565c0'); r++;
+  txt(r, 'メニューバー →「⚡ サポート」→「☀️ 朝の準備」をクリック。これだけでOK。'); r++;
+  r++;
+  sub(r, '「朝の準備」が自動でやってくれること：', '#e3f2fd'); r++;
+  pair(r, '① シート作成', '今日の日付（例: 2026/04/10）のシートを自動作成'); r++;
+  pair(r, '② 未返信の引継', '昨日までの未返信メッセージを今日のシートにコピー'); r++;
+  pair(r, '③ AI回答生成', '未返信のメッセージにAIが回答案を自動作成'); r++;
+  pair(r, '④ ダッシュボード', '対応状況のダッシュボードを更新'); r++;
+  r++;
+  txt(r, '💡 シートが既にある場合は、新着メッセージの同期だけ行います。\n💡 明日のシートを先に作りたい場合：「サポート対応」→「📅 明日の返信シートを作成」'); r++;
+  r += 2;
+
+  // =========== STEP 2: シートの見方 ===========
+  sec(r, 'STEP 2 ─ シートの見方', '#2e7d32'); r++;
+  txt(r, '日別シートを開くと、1行＝1つのお客様メッセージです。\n左から右に、こんな情報が並んでいます：'); r++;
+  r++;
+  sub(r, '【自動で入る列】触らなくてOK', '#e8f5e9'); r++;
+  pair(r, 'C プロダクト', 'SPS / STD / ELT / PRM（色分けされる）'); r++;
+  pair(r, 'E 時間', 'メッセージが届いた時刻'); r++;
+  pair(r, 'F 本名', 'お客様の本名（自動で名前解決）'); r++;
+  pair(r, 'G LINE名', 'クリックするとLステップのトーク画面を開ける'); r++;
+  pair(r, 'H 問い合わせ', 'お客様が送ってきた内容'); r++;
+  pair(r, 'I 意図/緊急度', 'AIが「何の相談か」を自動分類した結果'); r++;
+  pair(r, 'J AI案', 'AIが作った回答の下書き（そのまま使ってもOK）'); r++;
+  pair(r, 'O 経過', '受信からの経過時間（例: 2h30m）。対応が遅れてないかチェック'); r++;
+  r++;
+  sub(r, '【自分で操作する列】ここだけ触ればOK', '#c8e6c9'); r++;
+  pair(r, 'A 担当者', 'プルダウンで自分の名前を選択。同じお客様の全行に自動反映'); r++;
+  pair(r, 'B 引き継ぎ', '他のスタッフに引き継ぐ場合に選択'); r++;
+  pair(r, 'K 返信入力', '実際に送る返信文を入力する欄（J列のAI案をコピペ編集してもOK）'); r++;
+  pair(r, 'L 一時返信  ☐', 'チェック → 「一旦見たよ」マーク。行が薄グレーになる'); r++;
+  pair(r, 'M 済み  ☐', 'チェック → K列の内容がLINEで自動送信される。完了！'); r++;
+  pair(r, 'N メモ', '社内用メモ。送信履歴も自動追記される'); r++;
+  r += 2;
+
+  // =========== STEP 3: 返信する ===========
+  sec(r, 'STEP 3 ─ お客様に返信する（3ステップ）', '#e65100'); r++;
+  r++;
+  sub(r, '通常の返信', '#fff3e0'); r++;
+  pair(r, '❶ 確認する', 'H列（問い合わせ）を読む → J列（AI案）を参考にする'); r++;
+  pair(r, '❷ 返信を書く', 'K列に返信文を入力。AI案をコピペして編集するのが最速'); r++;
+  pair(r, '❸ チェックを入れる', 'M列（済み）にチェック ☑ → LINEに自動送信！ 完了！'); r++;
+  r++;
+  sub(r, 'よくあるパターン', '#fff3e0'); r++;
+  pair(r, 'AI案をそのまま送りたい', 'J列の内容をK列にコピペ → M列チェック'); r++;
+  pair(r, 'Lステップで既に対応済み', 'K列は空のまま → M列チェック（送信せず完了マーク）'); r++;
+  pair(r, '今は返信できないけど見た', 'L列（一時返信）にチェック（薄グレーになる）→ 後でK列入力してM列チェック'); r++;
+  pair(r, 'AI案を作り直したい', 'I列に「もっと丁寧に」など指示を書くとAI案が再生成される'); r++;
+  r += 2;
+
+  // =========== STEP 4: 色の早見表 ===========
+  sec(r, 'STEP 4 ─ 色の早見表（パッと見で状態がわかる）', '#6a1b9a'); r++;
+  txt(r, 'シートを開いたら、まず行の色をチェック。色で「何をすべきか」が一目でわかります。'); r++;
+  r++;
+
+  sub(r, '■ 行全体の背景色 ＝ 対応ステータス', '#ede7f6'); r++;
+  var cs = r;
+  pair(r, '　白（通常）', '未対応。返信が必要！ 上から順に対応していこう'); r++;
+  pair(r, '　薄グレー', '一時返信マーク済み（L列チェック）。「見たよ」状態。あとで正式返信する'); r++;
+  pair(r, '　濃グレー＋文字も薄い', '対応完了！（M列チェック済み）。もう何もしなくてOK'); r++;
+  sheet.getRange(cs, 1, 1, W).setBackground('#ffffff').setFontColor('#000000');
+  sheet.getRange(cs + 1, 1, 1, W).setBackground('#f0f0f0').setFontColor('#888888');
+  sheet.getRange(cs + 2, 1, 1, W).setBackground('#d9d9d9').setFontColor('#999999');
+  r++;
+
+  sub(r, '■ 行全体の背景色 ＝ メッセージの緊急度（AIが自動判定）', '#ede7f6'); r++;
+  var cs2 = r;
+  pair(r, '　赤い行', '最優先！ 解約・退会・返金・クーリングオフなどの意図を検知。すぐ上長に相談'); r++;
+  pair(r, '　オレンジの行', '支払い・契約に関する相談。慎重に対応が必要'); r++;
+  pair(r, '　黄色の行', '感情ケアが必要（不満・不安を感じている）。寄り添った対応を'); r++;
+  sheet.getRange(cs2, 1, 1, W).setBackground('#ffcdd2').setFontColor('#b71c1c');
+  sheet.getRange(cs2 + 1, 1, 1, W).setBackground('#ffe0b2').setFontColor('#e65100');
+  sheet.getRange(cs2 + 2, 1, 1, W).setBackground('#fff9c4').setFontColor('#f57f17');
+  r++;
+
+  sub(r, '■ C列（プロダクト）の背景色 ＝ プラン識別', '#ede7f6'); r++;
+  var cs3 = r;
+  pair(r, '　青（STD）', 'スタンダードプラン'); r++;
+  pair(r, '　オレンジ（PRM）', 'プレミアムプラン'); r++;
+  pair(r, '　緑（ELT）', 'エリートプラン'); r++;
+  pair(r, '　赤（SPS）', 'スペシャルプラン'); r++;
+  sheet.getRange(cs3, 1).setBackground('#bbdefb').setFontWeight('bold');
+  sheet.getRange(cs3 + 1, 1).setBackground('#ffe0b2').setFontWeight('bold');
+  sheet.getRange(cs3 + 2, 1).setBackground('#c8e6c9').setFontWeight('bold');
+  sheet.getRange(cs3 + 3, 1).setBackground('#ffcdd2').setFontWeight('bold');
+  r++;
+
+  sub(r, '■ F-G列（名前）が紫 ＝ 複数メッセージ', '#ede7f6'); r++;
+  var cs4 = r;
+  pair(r, '　紫の名前欄', 'この人は複数回メッセージを送ってきている。最新の行（一番上）だけ対応すればOK。古い行は自動でグレーアウト＆下に移動する'); r++;
+  sheet.getRange(cs4, 1).setBackground('#e1bee7');
+  r += 2;
+
+  // =========== STEP 5: 行の並び順 ===========
+  sec(r, 'STEP 5 ─ 行の並び順（自動ソート）', '#00695c'); r++;
+  txt(r, 'シートは自動でソートされます。「上から順に対応する」だけでOK。'); r++;
+  r++;
+  pair(r, '▲ いちばん上', '対応が必要な最新メッセージ（各お客様の一番新しいもの）'); r++;
+  pair(r, '── 真ん中あたり', '同じお客様の古いメッセージ（薄グレー。参考用、直接対応不要）'); r++;
+  pair(r, '▼ いちばん下', '対応完了（濃グレー）'); r++;
+  r++;
+  txt(r, '💡 新着メッセージが届くと自動的に正しい位置に挿入されます。\n💡 M列チェックで対応完了すると、その行は自動的に一番下へ移動します。'); r++;
+  r += 2;
+
+  // =========== 仕組みの解説 ===========
+  sec(r, '仕組み ─ このシートの裏側で何が起きているか', '#37474f'); r++;
+  txt(r, '知らなくても使えますが、知っておくとトラブル時に役立ちます。'); r++;
+  r++;
+
+  sub(r, '■ メッセージが届いてからシートに表示されるまで', '#eceff1'); r++;
+  pair(r, '① お客様がLINEで送信', 'LINE公式アカウント（SPS/STD/ELT/PRM）にメッセージが届く'); r++;
+  pair(r, '② Webhookで自動受信', 'LINEからこのスプレッドシートに自動転送される（数秒）'); r++;
+  pair(r, '③ 顧客情報を自動解決', 'LINEのuserIdから顧客DBやマスタを検索し、本名・プランを特定'); r++;
+  pair(r, '④ 日別シートに追記', '当日のシートに1行追加。LINE名にはLステップへのリンクも自動埋込'); r++;
+  pair(r, '⑤ AI回答を自動生成', '30秒バッファリング後、AIが意図分類＋回答案を生成してJ列に書き込み'); r++;
+  r++;
+
+  sub(r, '■ M列チェック → LINE送信の仕組み', '#eceff1'); r++;
+  pair(r, 'onEditトリガー', 'M列のチェックボックスを変更するとGASのonEditが発火'); r++;
+  pair(r, 'K列の内容を確認', 'K列（返信入力）に内容があれば、LステップAPIでLINE送信'); r++;
+  pair(r, 'K列が空なら', '送信せず「対応済み」マークのみ（既にLステップ等で対応した場合）'); r++;
+  pair(r, '同一顧客を一括完了', '同じお客様の未返信行も全て自動でM列チェック → 下に移動'); r++;
+  r++;
+
+  sub(r, '■ シート間のデータ連携', '#eceff1'); r++;
+  pair(r, 'サポート対応シート', '全メッセージの元データ。Webhook受信時にここに記録される'); r++;
+  pair(r, '日別シート（yyyy/MM/dd）', 'サポート対応シートから当日分を抽出したもの。普段はこっちで作業'); r++;
+  pair(r, '顧客DB（プラン別）', 'お客様の情報（名前・プラン・登録ID等）。LINE名の自動解決に使用'); r++;
+  pair(r, 'userIdマスタ', 'LINE userId → 本名・プラン・LステップIDの対応表。最優先で参照'); r++;
+  pair(r, 'ダッシュボード', 'プラン別・担当者別の対応状況を集計したシート。5分毎に自動更新'); r++;
+  r++;
+
+  sub(r, '■ 未返信の引き継ぎの仕組み', '#eceff1'); r++;
+  txt(r, '過去7日分の日別シートから、M列が未チェック（未対応）の行を自動で引き継ぎます。\n引き継がれた行のN列（メモ）には [引継] と記載されます。\n前日に対応しきれなかったものが翌日のシートに自動で出てくるので、漏れがありません。'); r++;
+  r += 2;
+
+  // =========== 困ったとき ===========
+  sec(r, '困ったときは', '#455a64'); r++;
+  r++;
+  sub(r, '■ 表示・見た目の問題', '#eceff1'); r++;
+  pair(r, '表示がおかしい / 色がずれてる', '「⚡ サポート」→「🔄 シートをリフレッシュ」で経過時間・色・ソートを一括再適用'); r++;
+  pair(r, 'LINE名のリンクがない', '「サポート対応」→「🔧 日別シートを修復」でリンク・名前を一括補完'); r++;
+  pair(r, '旧シートにL列（一時返信）がない', '「サポート対応」→「🔄 現在のシートを新レイアウトに変換」'); r++;
+  r++;
+  sub(r, '■ AI回答の問題', '#eceff1'); r++;
+  pair(r, 'AI案（J列）が空のまま', '「サポート対応」→「📋 このシートのAI回答を一括生成」'); r++;
+  pair(r, 'AI案の内容がイマイチ', 'I列に「もっと丁寧に」「具体的な手順を」等の指示を書く → AI案が再生成される'); r++;
+  pair(r, '特定の行だけAI再生成したい', '行を選択して「サポート対応」→「選択行のAI回答を再生成」'); r++;
+  r++;
+  sub(r, '■ 全体の把握', '#eceff1'); r++;
+  pair(r, '全体の対応状況を見たい', '「サポート対応」→「📊 ダッシュボード更新」→「ダッシュボード」シートを確認'); r++;
+  pair(r, '未返信が何件あるか知りたい', '「⚡ サポート」→「📊 未返信サマリー」で件数をトースト表示'); r++;
+  r++;
+  sub(r, '■ その他', '#eceff1'); r++;
+  pair(r, '明日のシートを先に作りたい', '「サポート対応」→「📅 明日の返信シートを作成」'); r++;
+  pair(r, 'メニューが表示されない', 'シートを閉じて開き直すとメニューが再読み込みされます'); r++;
+
+  // =========== 書式設定 ===========
+  sheet.setColumnWidth(1, 220);
+  sheet.setColumnWidth(2, 700);
+  sheet.getRange(1, 1, r, W).setFontFamily('Meiryo').setFontSize(11);
+  sheet.setFrozenRows(1);
+
+  ss.setActiveSheet(sheet);
+  ss.toast('📖 使い方ガイドを作成しました', '完了', 3);
 }
 
 // ===================================================================

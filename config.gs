@@ -137,7 +137,6 @@ var RES_TOTAL_COLS = 13;
 var TOTAL_COLS = 13;
 
 // ===== 日別シートの列番号定数（1始まり） =====
-// 旧レイアウトベース。Lステップ列→LINE名にリンク埋込で廃止、一次返信→対応済みに統合
 var DAILY_COL = {
   STAFF: 1,           // A: 担当者
   HANDOFF: 2,         // B: 引き継ぎ
@@ -150,15 +149,16 @@ var DAILY_COL = {
   INTENT: 9,          // I: 意図/緊急度
   AI_REPLY: 10,       // J: AI案
   HUMAN_REPLY: 11,    // K: 返信入力
-  REPLIED: 12,        // L: 済み（チェック → K列に内容あれば送信、空なら対応済みマーク）
-  NOTES: 13           // M: メモ
+  TEMP_REPLY: 12,     // L: 一時返信（チェック → 一時対応済みマーク、薄グレー表示）
+  REPLIED: 13,        // M: 済み（チェック → K列に内容あれば送信、空なら対応済みマーク）
+  NOTES: 14           // N: メモ
 };
 
-var DAILY_TOTAL_COLS = 13;
+var DAILY_TOTAL_COLS = 14;
 
 var DAILY_HEADER = ['担当者', '引き継ぎ', 'プロダクト', 'userId', '時間',
   '本名', 'LINE名', '問い合わせ', '意図/緊急度',
-  'AI案', '返信入力', '済み', 'メモ'];
+  'AI案', '返信入力', '一時返信', '済み', 'メモ'];
 
 var DAILY_ROW_HEIGHT = 72;
 

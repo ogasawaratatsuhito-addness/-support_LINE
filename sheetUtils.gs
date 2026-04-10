@@ -8,6 +8,97 @@
 // ===================================================================
 
 /**
+ * Lステップ登録IDからトーク画面URLを生成する
+ * リンク生成を1箇所に集約し、URL不整合を防止
+ * @param {string} regId - Lステップ登録ID（member ID）
+ * @returns {string} LステップトークURL（regIdが空なら空文字）
+ */
+function buildLstepTalkUrl_(regId) {
+  if (!regId) return '';
+  return 'https://manager.linestep.net/line/visual?member=' + regId;
+}
+
+/**
+ * 日別シートが新レイアウト（14列: L=一時返信）か旧レイアウト（13列: L=済み）かを判定する
+ * @param {Sheet} sheet - 日別シート
+ * @returns {boolean} true=新レイアウト
+ */
+function isDailySheetNewLayout_(sheet) {
+  try {
+    var lastCol = sheet.getLastColumn();
+    if (lastCol < 12) return false;
+    var header = sheet.getRange(1, 1, 1, Math.min(lastCol, 15)).getValues()[0];
+    return header.indexOf('一時返信') !== -1;
+  } catch (_) {
+    return false;
+  }
+}
+
+/**
+ * 日別シートからデータを読み込み、新レイアウト（14列）に正規化して返す。
+ * 旧レイアウト（13列: L=済み, M=メモ）のシートも自動検出して対応する。
+ * @param {Sheet} sheet - 日別シート
+ * @returns {Array} 正規化された2次元配列（14列: A〜N）
+ */
+function readDailySheetNormalized_(sheet) {
+  var lastRow = sheet.getLastRow();
+  if (lastRow < 2) return [];
+
+  var lastCol = sheet.getLastColumn();
+  if (lastCol < 1) return [];
+
+  if (isDailySheetNewLayout_(sheet)) {
+    var readCols = Math.min(lastCol, DAILY_TOTAL_COLS);
+    var data = sheet.getRange(2, 1, lastRow - 1, readCols).getValues();
+    if (readCols < DAILY_TOTAL_COLS) {
+      for (var p = 0; p < data.length; p++) {
+        while (data[p].length < DAILY_TOTAL_COLS) data[p].push('');
+      }
+    }
+    return data;
+  }
+
+  var actualCols = Math.min(lastCol, 13);
+  if (actualCols < 1) return [];
+  var oldData = sheet.getRange(2, 1, lastRow - 1, actualCols).getValues();
+  var newData = [];
+  for (var i = 0; i < oldData.length; i++) {
+    var row = [];
+    for (var c = 0; c < 11; c++) row.push(c < actualCols ? oldData[i][c] : '');
+    row.push(false);
+    row.push(actualCols > 11 ? (oldData[i][11] || false) : false);
+    row.push(actualCols > 12 ? (oldData[i][12] || '') : '');
+    newData.push(row);
+  }
+  return newData;
+}
+
+/**
+ * 旧レイアウトの日別シートで編集されたカラム番号を新レイアウトに変換する
+ * @param {Sheet} sheet - 日別シート
+ * @param {number} col - 編集されたカラム番号（1始まり）
+ * @returns {number} 新レイアウトでのカラム番号
+ */
+function mapEditColumnToNew_(sheet, col) {
+  if (isDailySheetNewLayout_(sheet)) return col;
+  if (col >= 12) return col + 1;
+  return col;
+}
+
+/**
+ * 新レイアウトの論理列番号を、実際のシート上の列番号に変換する
+ * 旧レイアウトではL(一時返信)が存在しないため、REPLIED以降を1つ前にずらす
+ * @param {Sheet} sheet - 日別シート
+ * @param {number} newCol - 新レイアウトでの列番号（1始まり）
+ * @returns {number} 実際のシート上の列番号
+ */
+function getActualDailyCol_(sheet, newCol) {
+  if (isDailySheetNewLayout_(sheet)) return newCol;
+  if (newCol <= 11) return newCol;
+  return newCol - 1;
+}
+
+/**
  * シートを取得する（見つからなければエラー）
  * @param {string} sheetName - シート名
  * @returns {Sheet} シート
@@ -268,8 +359,8 @@ function handleEdit(e) {
 function handleDailySheetEdit_(e, sheet) {
   var range = e.range;
   var row = range.getRow();
-  var col = range.getColumn();
-
+  var rawCol = range.getColumn();
+  var col = mapEditColumnToNew_(sheet, rawCol);
 
   if (row < 2) return;
 
@@ -377,11 +468,12 @@ function handleDailySheetEdit_(e, sheet) {
     var result = sendMessageWithFallback_(userId, humanReply, plan, staffName);
     if (result.sent) {
       var ts = Utilities.formatDate(new Date(), 'Asia/Tokyo', 'MM/dd HH:mm');
-      var existing = String(sheet.getRange(row, DAILY_COL.NOTES).getValue());
+      var actualNotesCol = getActualDailyCol_(sheet, DAILY_COL.NOTES);
+      var existing = String(sheet.getRange(row, actualNotesCol).getValue());
       var note = existing
         ? existing + '\n[' + ts + '] 自動送信済(' + (result.via || 'unknown') + ')'
         : '[' + ts + '] 自動送信済(' + (result.via || 'unknown') + ')';
-      sheet.getRange(row, DAILY_COL.NOTES).setValue(note);
+      sheet.getRange(row, actualNotesCol).setValue(note);
 
       // 同一顧客の未返信行を全てチェック済みにする
       var checkedCount = batchCheckSameCustomer_(sheet, row, customerName, plan, userId);
@@ -405,19 +497,78 @@ function handleDailySheetEdit_(e, sheet) {
 }
 
 /**
- * 日別シートをソートする（未完了が上、完了が下、それぞれ時系列順）
- * L列チェック後に呼ばれ、チェック済み行が自動的に下に移動する
+ * 日別シートをソートする（3段階: 最新未返信→古い未返信→返信済み）
+ *
+ * 同一顧客の未返信が複数ある場合、最新メッセージだけが上部に残り、
+ * 古いメッセージは返信済みの直前（中間エリア）に移動する。
+ *
+ * ソート順:
+ *   0 = 未返信（顧客ごとの最新メッセージ） → 最上部
+ *   1 = 未返信（同一顧客の古いメッセージ） → 中間
+ *   2 = 返信済み → 最下部
+ * 各グループ内はタイムスタンプ昇順。
+ *
+ * ヘルパー列（O列=15列目）に優先度を一時書き込みし、
+ * シート組み込みsortで書式・RichText・チェックボックスを維持する。
  */
 function sortDailySheet_(sheet) {
   try {
     var lastRow = sheet.getLastRow();
     if (lastRow < 3) return;
-    var sortCols = DAILY_TOTAL_COLS + 1;
-    var range = sheet.getRange(2, 1, lastRow - 1, sortCols);
+
+    var data = readDailySheetNormalized_(sheet);
+
+    // 顧客キー → 最新タイムスタンプ（未返信のみ）
+    var customerLatest = {};
+    for (var i = 0; i < data.length; i++) {
+      if (data[i][DAILY_COL.REPLIED - 1] === true) continue;
+      var msg = String(data[i][DAILY_COL.MESSAGE - 1] || '').trim();
+      if (!msg) continue;
+
+      var uid = String(data[i][DAILY_COL.USER_ID - 1]).trim();
+      var name = String(data[i][DAILY_COL.NAME - 1]).trim();
+      var plan = String(data[i][DAILY_COL.PLAN - 1]).trim();
+      var key = (uid || name) + '|' + plan;
+
+      var ts = data[i][DAILY_COL.TIMESTAMP - 1];
+      var time = ts instanceof Date ? ts.getTime() : new Date(ts).getTime();
+      if (isNaN(time)) time = 0;
+
+      if (!customerLatest[key] || time > customerLatest[key]) {
+        customerLatest[key] = time;
+      }
+    }
+
+    // ヘルパー列に優先度を書き込み（実際のシート列数+1に配置）
+    var actualLastCol = isDailySheetNewLayout_(sheet) ? 15 : 14;
+    var SORT_HELPER_COL = actualLastCol + 1;
+    var sortValues = [];
+    for (var j = 0; j < data.length; j++) {
+      if (data[j][DAILY_COL.REPLIED - 1] === true) {
+        sortValues.push([2]);
+        continue;
+      }
+      var uid2 = String(data[j][DAILY_COL.USER_ID - 1]).trim();
+      var name2 = String(data[j][DAILY_COL.NAME - 1]).trim();
+      var plan2 = String(data[j][DAILY_COL.PLAN - 1]).trim();
+      var key2 = (uid2 || name2) + '|' + plan2;
+
+      var ts2 = data[j][DAILY_COL.TIMESTAMP - 1];
+      var time2 = ts2 instanceof Date ? ts2.getTime() : new Date(ts2).getTime();
+      if (isNaN(time2)) time2 = 0;
+
+      sortValues.push([customerLatest[key2] === time2 ? 0 : 1]);
+    }
+
+    sheet.getRange(2, SORT_HELPER_COL, lastRow - 1, 1).setValues(sortValues);
+
+    var range = sheet.getRange(2, 1, lastRow - 1, SORT_HELPER_COL);
     range.sort([
-      { column: DAILY_COL.REPLIED, ascending: true },
+      { column: SORT_HELPER_COL, ascending: true },
       { column: DAILY_COL.TIMESTAMP, ascending: true }
     ]);
+
+    sheet.getRange(2, SORT_HELPER_COL, lastRow - 1, 1).clearContent();
   } catch (e) {
     Logger.log('ソートエラー（無視可）: ' + e.message);
   }
@@ -577,7 +728,8 @@ function batchCheckSameCustomer_(sheet, currentRow, customerName, plan, userId) 
   var normName = normalizeNameForMatch_(customerName);
   var normLineName = normalizeNameForMatch_(lineName);
 
-  var data = sheet.getRange(2, 1, lastRow - 1, DAILY_COL.REPLIED).getValues();
+  var data = readDailySheetNormalized_(sheet);
+  var actualRepliedCol = getActualDailyCol_(sheet, DAILY_COL.REPLIED);
   var checked = 0;
 
   for (var i = 0; i < data.length; i++) {
@@ -600,7 +752,7 @@ function batchCheckSameCustomer_(sheet, currentRow, customerName, plan, userId) 
     else if (normLineName && rowLineName && normLineName === rowLineName) isSame = true;
 
     if (isSame) {
-      sheet.getRange(r, DAILY_COL.REPLIED).setValue(true);
+      sheet.getRange(r, actualRepliedCol).setValue(true);
       checked++;
     }
   }
@@ -1676,12 +1828,13 @@ function getOrCreateTodayDailySheet_() {
     if (carryRows.length > 0) {
       sheet.getRange(2, 1, carryRows.length, DAILY_TOTAL_COLS).setValues(carryRows);
       for (var cr = 0; cr < carryRows.length; cr++) {
+        sheet.getRange(cr + 2, DAILY_COL.TEMP_REPLY).insertCheckboxes();
         sheet.getRange(cr + 2, DAILY_COL.REPLIED).insertCheckboxes();
-        // N列: 経過時間数式
+        // O列: 経過時間数式
         var crRow = cr + 2;
         try {
-          sheet.getRange(crRow, 14).setFormula(
-            '=IF(L' + crRow + '=TRUE,"済",IF(E' + crRow + '="","",IF(INT((NOW()-E' + crRow + ')*24)>=1,INT((NOW()-E' + crRow + ')*24)&"h"&TEXT(MOD(INT((NOW()-E' + crRow + ')*1440),60),"00")&"m",INT((NOW()-E' + crRow + ')*1440)&"m")))'
+          sheet.getRange(crRow, 15).setFormula(
+            '=IF(M' + crRow + '=TRUE,"済",IF(E' + crRow + '="","",IF(INT((NOW()-E' + crRow + ')*24)>=1,INT((NOW()-E' + crRow + ')*24)&"h"&TEXT(MOD(INT((NOW()-E' + crRow + ')*1440),60),"00")&"m",INT((NOW()-E' + crRow + ')*1440)&"m")))'
           );
         } catch (_) {}
       }
@@ -1697,27 +1850,26 @@ function getOrCreateTodayDailySheet_() {
 }
 
 /**
- * 過去7日分の日別シートから未返信メッセージを収集する
- * getOrCreateTodayDailySheet_ と createDailySheet の両方から使う共通関数
+ * 前日の日別シートから未返信メッセージを収集する
  * @param {Spreadsheet} ss - スプレッドシート
  * @param {string} todayName - 当日のシート名（除外用）
- * @returns {Array} 引き継ぎ行の配列
+ * @returns {Array} 引き継ぎ行の配列（14列）
  */
 function collectUnrepliedFromPast_(ss, todayName) {
   var now = new Date();
   var carryRows = [];
 
-  for (var daysBack = 1; daysBack <= 7; daysBack++) {
-    var pastDate = new Date(now);
-    pastDate.setDate(pastDate.getDate() - daysBack);
-    var pastName = Utilities.formatDate(pastDate, 'Asia/Tokyo', 'yyyy/MM/dd');
-    if (pastName === todayName) continue;
+  var yesterday = new Date(now);
+  yesterday.setDate(yesterday.getDate() - 1);
+  var pastName = Utilities.formatDate(yesterday, 'Asia/Tokyo', 'yyyy/MM/dd');
+  if (pastName === todayName) return carryRows;
 
-    var pastSheet = ss.getSheetByName(pastName);
-    if (!pastSheet || pastSheet.getLastRow() < 2) continue;
+  var pastSheet = ss.getSheetByName(pastName);
+  if (!pastSheet || pastSheet.getLastRow() < 2) return carryRows;
 
-    var pastLastRow = pastSheet.getLastRow();
-    var pastData = pastSheet.getRange(2, 1, pastLastRow - 1, DAILY_TOTAL_COLS).getValues();
+  var pastData = readDailySheetNormalized_(pastSheet);
+
+  {
 
     for (var y = 0; y < pastData.length; y++) {
       var pastReplied = pastData[y][DAILY_COL.REPLIED - 1];
@@ -1742,6 +1894,7 @@ function collectUnrepliedFromPast_(ss, todayName) {
         pastData[y][DAILY_COL.AI_REPLY - 1] || '',
         pastData[y][DAILY_COL.HUMAN_REPLY - 1] || '',
         false,
+        false,
         carryNotes
       ]);
     }
@@ -1749,6 +1902,8 @@ function collectUnrepliedFromPast_(ss, todayName) {
 
   return carryRows;
 }
+
+
 
 /**
  * 当日の日別シートにメッセージを追記する
@@ -1762,6 +1917,24 @@ function appendToDailySheet_(msgData, now, supportRow) {
   var customerName = msgData.customerName || msgData.lineName || '';
   var lineName = msgData.lineName || '';
   var plan = msgData.plan || '';
+  var msgUserId = String(msgData.userId || '').trim();
+  var msgSnippet = String(msgData.message || '').trim().substring(0, 80);
+
+  // 重複チェック: 同一userId + 同一メッセージ（先頭80文字）が既にあればスキップ
+  try {
+    var lastRowDup = dailySheet.getLastRow();
+    if (lastRowDup >= 2) {
+      var dupCheckData = dailySheet.getRange(2, 1, lastRowDup - 1, DAILY_TOTAL_COLS).getValues();
+      for (var dd = dupCheckData.length - 1; dd >= 0; dd--) {
+        var exMsg = String(dupCheckData[dd][DAILY_COL.MESSAGE - 1] || '').trim().substring(0, 80);
+        var exUid = String(dupCheckData[dd][DAILY_COL.USER_ID - 1] || '').trim();
+        if (msgUserId && exUid === msgUserId && exMsg === msgSnippet) {
+          Logger.log('日別シート重複スキップ: ' + msgUserId + ' / ' + msgSnippet.substring(0, 30));
+          return;
+        }
+      }
+    }
+  } catch (_) {}
 
   var dailyRow = new Array(DAILY_TOTAL_COLS);
   for (var i = 0; i < DAILY_TOTAL_COLS; i++) dailyRow[i] = '';
@@ -1772,7 +1945,6 @@ function appendToDailySheet_(msgData, now, supportRow) {
   dailyRow[DAILY_COL.NAME - 1] = customerName;
   dailyRow[DAILY_COL.LINE_NAME - 1] = lineName;
   dailyRow[DAILY_COL.MESSAGE - 1] = msgData.message || '';
-  // 引き継ぎ者は手動運用のため自動設定しない（msgData.handoffは無視）
 
   // 同一顧客の既存行から担当者のみ引き継ぐ（引き継ぎ者は手動）
   try {
@@ -1794,6 +1966,7 @@ function appendToDailySheet_(msgData, now, supportRow) {
       }
     }
   } catch (_) {}
+  dailyRow[DAILY_COL.TEMP_REPLY - 1] = false;
   dailyRow[DAILY_COL.REPLIED - 1] = false;
 
   // 新着メッセージは「最初のチェック済み行」の直前に挿入する
@@ -1822,19 +1995,22 @@ function appendToDailySheet_(msgData, now, supportRow) {
     newDailyRow = dailySheet.getLastRow();
   }
 
-  // Lステップトークリンクを生成（マスタ優先）
+  // Lステップトークリンクを生成（regId優先、マスタ→DB検索の順）
   try {
     var linkUrl = '';
     var masterEntry = msgData.userId ? findCustomerByMaster_(msgData.userId) : null;
-    if (masterEntry && masterEntry.lstep) {
-      linkUrl = masterEntry.lstep;
-    } else {
+    if (masterEntry) {
+      linkUrl = masterEntry.regId
+        ? buildLstepTalkUrl_(masterEntry.regId)
+        : (masterEntry.lstep || '');
+    }
+    if (!linkUrl) {
       var lookupName = customerName || lineName;
       var custForLink = plan && PLAN_SHEET_MAP[plan]
         ? getCustomerData(lookupName, plan)
         : findCustomerByName(lookupName);
       if (custForLink && custForLink.found !== false && custForLink.registerId) {
-        linkUrl = 'https://manager.linestep.net/line/visual?member=' + custForLink.registerId;
+        linkUrl = buildLstepTalkUrl_(custForLink.registerId);
       }
     }
     if (linkUrl) {
@@ -1851,17 +2027,18 @@ function appendToDailySheet_(msgData, now, supportRow) {
     dailySheet.setRowHeight(newDailyRow, DAILY_ROW_HEIGHT);
   }
 
+  dailySheet.getRange(newDailyRow, DAILY_COL.TEMP_REPLY).insertCheckboxes();
   dailySheet.getRange(newDailyRow, DAILY_COL.REPLIED).insertCheckboxes();
   dailySheet.getRange(newDailyRow, DAILY_COL.TIMESTAMP).setNumberFormat('MM/dd HH:mm');
 
-  // N列(14列目): 経過時間の数式（3h12m形式）
+  // O列(15列目): 経過時間の数式（3h12m形式）
   try {
-    if (dailySheet.getLastColumn() < 14) {
-      dailySheet.insertColumnAfter(13);
+    if (dailySheet.getLastColumn() < 15) {
+      dailySheet.insertColumnAfter(14);
     }
     var r = newDailyRow;
-    dailySheet.getRange(r, 14).setFormula(
-      '=IF(L' + r + '=TRUE,"済",IF(E' + r + '="","",IF(INT((NOW()-E' + r + ')*24)>=1,INT((NOW()-E' + r + ')*24)&"h"&TEXT(MOD(INT((NOW()-E' + r + ')*1440),60),"00")&"m",INT((NOW()-E' + r + ')*1440)&"m")))'
+    dailySheet.getRange(r, 15).setFormula(
+      '=IF(M' + r + '=TRUE,"済",IF(E' + r + '="","",IF(INT((NOW()-E' + r + ')*24)>=1,INT((NOW()-E' + r + ')*24)&"h"&TEXT(MOD(INT((NOW()-E' + r + ')*1440),60),"00")&"m",INT((NOW()-E' + r + ')*1440)&"m")))'
     );
   } catch (elapsedErr) {
     Logger.log('経過時間数式エラー（無視可）: ' + elapsedErr.message);
